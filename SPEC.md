@@ -181,7 +181,7 @@ def for_config(cfg) -> Destination
 def encode(handbrake_path: str, src: Path, dst: Path, profile: str,
            quality: int, emit, cancel: threading.Event) -> Path
 ```
-- HEVC: `--encoder x265 --quality <q>`; H.264: `--encoder x264 --quality <q>`. Always `--format av_mkv --all-audio --aencoder copy --audio-fallback flac16 --all-subtitles --markers --comb-detect --decomb`. Without `--aencoder` HandBrakeCLI downmixes to lossy stereo. No burn-in. Env: `LC_ALL=C`.
+- HEVC: `--encoder x265 --quality <q>`; H.264: `--encoder x264 --quality <q>`. Always `--format av_mkv --all-audio --aencoder copy --audio-fallback flac16 --all-subtitles --markers --comb-detect --decomb --crop 0:0:0:0`. Without `--aencoder` HandBrakeCLI downmixes to lossy stereo. No cropping: Fedora's HandBrake 1.12.0 (built against the system FFmpeg) ignores the crop offset and loses picture. No burn-in. Env: `LC_ALL=C`.
 - Progress lines (verified, info.md §2): `Encoding: task <n> of <total>, <pct> %` with OPTIONAL suffix ` (<fps> fps, avg <avg> fps, ETA <HH>h<MM>m<SS>s)`; task word may also be `Muxing:` (treat as ≥99% encode, emit stage "ENCODE" detail "Finalizing"). Regex (stats group optional): `(Encoding|Muxing): task (\d+) of (\d+), (\d+\.?\d*) %( \(([\d.]+) fps, avg ([\d.]+) fps, ETA ([\dhms]+)\))?`
 - **Split stdout buffer on BOTH `\r` and `\n`** (tty uses `\r`; pipes newlines). On Windows non-progress log lines may not reach the pipe — never depend on them.
 - Scan phase lines (`Scanning title ...`) → emit stage "ENCODE", percent null, detail "Analyzing source".

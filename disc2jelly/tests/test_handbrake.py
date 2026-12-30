@@ -117,6 +117,7 @@ def test_encode_success_newline_separated(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert args[0] == "HandBrakeCLI"
     assert "--encoder" in args and args[args.index("--encoder") + 1] == "x265"
     assert args[args.index("--quality") + 1] == "22"
+    assert args[args.index("--crop") + 1] == "0:0:0:0"
     assert "--format" in args and args[args.index("--format") + 1] == "av_mkv"
     for flag in ("--all-audio", "--all-subtitles", "--markers"):
         assert flag in args
