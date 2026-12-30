@@ -18,6 +18,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Callable
 
@@ -26,6 +27,12 @@ PROGRESS_RE = re.compile(
     r"( \(([\d.]+) fps, avg ([\d.]+) fps, ETA ([\dhms]+)\))?"
 )
 SCAN_RE = re.compile(r"Scanning title \d+ of \d+")
+
+# The windowed Windows build has no console, so every console child would open
+# its own black window — and closing that window kills the encode.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+ERROR_TAIL_LINES = 20  # HandBrake log lines surfaced when an encode fails
 
 
 class EncodeError(Exception):
@@ -118,18 +125,33 @@ def encode(
         "--quality",
         str(quality),
         "--all-audio",
+        # Without an explicit encoder HandBrakeCLI falls back to its "CLI
+        # Default" preset: lossy re-encode plus a stereo downmix, 5.1 included.
+        "--aencoder",
+        "copy",
+        # DVD LPCM cannot be passed through; FLAC keeps it lossless.
+        "--audio-fallback",
+        "flac16",
         "--all-subtitles",
         "--markers",
+        # Most TV material on DVD is interlaced. The output is flagged
+        # progressive, so players never deinterlace it themselves. Only frames
+        # detected as combed are filtered.
+        "--comb-detect",
+        "--decomb",
     ]
     try:
         proc = subprocess.Popen(
             args,
+            # HandBrakeCLI reads single-key commands (q = quit) from stdin.
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
             env=_clean_env(),
+            creationflags=NO_WINDOW,
         )
     except OSError as exc:
         raise EncodeError(f"failed to start HandBrakeCLI: {exc}") from exc
@@ -184,6 +206,7 @@ def encode(
         return ev
 
     cancelled = False
+    tail: deque[str] = deque(maxlen=ERROR_TAIL_LINES)
     emit(_event("running", None, "Analyzing source"))
     while True:
         if cancel.is_set():
@@ -216,6 +239,8 @@ def encode(
                 )
         elif SCAN_RE.search(seg):
             emit(_event("running", None, "Analyzing source", log=seg))
+        else:
+            tail.append(seg)
     reader.join(timeout=5.0)
     rc = proc.wait()
 
@@ -223,10 +248,12 @@ def encode(
         emit(_event("cancelled", None, "Encode cancelled"))
         raise EncodeError("encode cancelled")
     if rc != 0:
-        emit(_event("error", None, f"HandBrakeCLI exited with code {rc}"))
+        emit(_event("error", None, f"HandBrakeCLI exited with code {rc}",
+                    log="\n".join(tail) or None))
         raise EncodeError(f"HandBrakeCLI exited with code {rc}")
     if not dst.is_file():
-        emit(_event("error", None, "no output file produced"))
+        emit(_event("error", None, "no output file produced",
+                    log="\n".join(tail) or None))
         raise EncodeError("encode exited 0 but output file is missing")
     emit(_event("done", 100.0, f"Encoded {dst.name}"))
     return dst

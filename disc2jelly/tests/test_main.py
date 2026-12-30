@@ -11,6 +11,8 @@ from fastapi.testclient import TestClient
 
 from app import config, jobs as jobs_mod, main
 
+BASE_URL = f"http://{main.HOST}:{main.PORT}"  # other Host headers are refused
+
 
 # ------------------------------------------------------------------ SSE (#5)
 
@@ -71,7 +73,7 @@ def test_sse_heartbeat_when_idle_then_disconnect(monkeypatch):
     monkeypatch.setattr(mgr, "subscribe", lambda: EmptyQueue())
 
     async def collect():
-        resp = await main.events(_FakeRequest(false_count=1))
+        resp = await main.events(_FakeRequest(false_count=main.HEARTBEAT_S))
         chunks = []
         async for chunk in resp.body_iterator:
             chunks.append(chunk)
@@ -89,7 +91,7 @@ def test_config_put_coerces_int_like_strings(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: config.Config())
     monkeypatch.setattr(config, "save",
                         lambda cfg, path=None: saved.update(cfg=cfg))
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
 
     resp = client.put("/api/config", json={
         "hevc_quality": "25",
@@ -105,7 +107,7 @@ def test_config_put_coerces_int_like_strings(monkeypatch):
 
 def test_config_put_rejects_non_numeric_quality(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: config.Config())
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
     resp = client.put("/api/config", json={"hevc_quality": "banana"})
     assert resp.status_code == 400
     assert resp.json()["ok"] is False
@@ -118,7 +120,7 @@ def test_config_put_rejects_a_blank_destination_kind(monkeypatch):
                         lambda: config.Config(destination_kind="webdav"))
     monkeypatch.setattr(config, "save",
                         lambda cfg, path=None: saved.update(cfg=cfg))
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
 
     resp = client.put("/api/config", json={"destination_kind": ""})
     assert resp.status_code == 400
@@ -129,7 +131,7 @@ def test_config_put_rejects_a_blank_destination_kind(monkeypatch):
 def test_config_put_rejects_an_unusable_library_root(monkeypatch):
     """A root that sanitises to nothing would silently fall back to the default."""
     monkeypatch.setattr(main, "_load_config", lambda: config.Config())
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
 
     resp = client.put("/api/config", json={"movies_root": "  "})
     assert resp.status_code == 400
@@ -145,7 +147,7 @@ def test_config_put_accepts_a_nested_root(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: config.Config())
     monkeypatch.setattr(config, "save",
                         lambda cfg, path=None: saved.update(cfg=cfg))
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
 
     resp = client.put("/api/config", json={
         "movies_root": "movies", "shows_root": "series", "naming_style": "plain",
@@ -183,7 +185,7 @@ def test_config_put_400_states_the_reason(monkeypatch):
     response carried only "errors" while the client read "error".
     """
     monkeypatch.setattr(main, "_load_config", lambda: config.Config())
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
     resp = client.put("/api/config", json={"encoder": "", "hevc_quality": 99})
     assert resp.status_code == 400
     body = resp.json()
@@ -197,7 +199,7 @@ def test_config_put_400_states_the_reason(monkeypatch):
 def test_duplicate_job_rejected_409(monkeypatch):
     mgr = _fresh_manager(monkeypatch)
     monkeypatch.setattr(mgr, "has_active_duplicate", lambda d, t: True)
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url=BASE_URL)
     resp = client.post("/api/jobs", json={
         "drive": "disc:0", "titles": [1], "title": "Some Movie",
     })
@@ -221,7 +223,7 @@ def test_drives_needs_no_makemkv(monkeypatch):
         drives_mod, "list_drives",
         lambda: [drives_mod.Drive(device="/dev/sr0", label="THE_MATRIX", has_disc=True)],
     )
-    resp = TestClient(main.app).get("/api/drives")
+    resp = TestClient(main.app, base_url=BASE_URL).get("/api/drives")
     assert resp.status_code == 200
     assert resp.json() == [
         {"device": "/dev/sr0", "label": "THE_MATRIX", "has_disc": True}
@@ -231,7 +233,7 @@ def test_drives_needs_no_makemkv(monkeypatch):
 def test_titles_503_when_handbrake_missing(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
     monkeypatch.setattr(main, "_find_handbrake", lambda cfg: None)
-    resp = TestClient(main.app).get("/api/titles", params={"device": "/dev/sr0"})
+    resp = TestClient(main.app, base_url=BASE_URL).get("/api/titles", params={"device": "/dev/sr0"})
     assert resp.status_code == 503
     assert "HandBrake" in resp.json()["error"]
 
@@ -250,7 +252,7 @@ def test_titles_scans_the_named_device(monkeypatch):
     monkeypatch.setattr(main, "_find_handbrake", lambda cfg: "/usr/bin/HandBrakeCLI")
     monkeypatch.setattr(scan_mod, "scan_titles", fake_scan)
 
-    resp = TestClient(main.app).get("/api/titles", params={"device": "/dev/sr0"})
+    resp = TestClient(main.app, base_url=BASE_URL).get("/api/titles", params={"device": "/dev/sr0"})
     assert resp.status_code == 200
     assert seen == {"device": "/dev/sr0", "min_seconds": 300}
     assert resp.json()[0]["duration_s"] == 3486
@@ -258,7 +260,7 @@ def test_titles_scans_the_named_device(monkeypatch):
 
 def test_disc_hint_classifies_a_series_label(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).get(
+    resp = TestClient(main.app, base_url=BASE_URL).get(
         "/api/disc/hint", params={"label": "Breaking Bad: Season 1: Disc 1"}
     )
     assert resp.json() == {
@@ -274,7 +276,7 @@ def test_tmdb_search_tv(monkeypatch):
         md, "search_shows",
         lambda key, q: [md.ShowMatch(1396, "Breaking Bad", "Breaking Bad", 2008, "")],
     )
-    resp = TestClient(main.app).get("/api/tmdb/search", params={"q": "bb", "kind": "tv"})
+    resp = TestClient(main.app, base_url=BASE_URL).get("/api/tmdb/search", params={"q": "bb", "kind": "tv"})
     assert resp.status_code == 200
     assert resp.json()[0]["name"] == "Breaking Bad"
 
@@ -287,7 +289,7 @@ def test_tmdb_season_episodes(monkeypatch):
         md, "season_episodes",
         lambda key, tid, season: [md.EpisodeInfo(1, 1, "Pilot")],
     )
-    resp = TestClient(main.app).get("/api/tmdb/tv/1396/season/1")
+    resp = TestClient(main.app, base_url=BASE_URL).get("/api/tmdb/tv/1396/season/1")
     assert resp.status_code == 200
     assert resp.json() == [{"season": 1, "episode": 1, "name": "Pilot"}]
 
@@ -298,14 +300,14 @@ def test_tmdb_uses_the_baked_key_when_none_is_configured(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: _cfg(tmdb_api_key=""))
     monkeypatch.setattr(md, "DEFAULT_TMDB_API_KEY", "baked")
     monkeypatch.setattr(md, "search_movies", lambda key, q: [] if key == "baked" else 1 / 0)
-    resp = TestClient(main.app).get("/api/tmdb/search", params={"q": "x"})
+    resp = TestClient(main.app, base_url=BASE_URL).get("/api/tmdb/search", params={"q": "x"})
     assert resp.status_code == 200
 
 
 def test_movie_job_builds_a_movie_relpath(monkeypatch):
     mgr = _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "movie", "titles": [1],
         "title": "The Matrix", "year": 1999, "tmdb_id": 603,
     })
@@ -320,7 +322,7 @@ def test_movie_job_builds_a_movie_relpath(monkeypatch):
 def test_extra_movie_titles_are_disambiguated(monkeypatch):
     _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "movie", "titles": [1, 5],
         "title": "Two Part", "year": None,
     })
@@ -334,7 +336,7 @@ def test_extra_movie_titles_are_disambiguated(monkeypatch):
 def test_series_job_builds_episode_relpaths(monkeypatch):
     _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "series", "title": "Breaking Bad",
         "year": 2008, "tmdb_id": 1396,
         "episodes": [
@@ -354,7 +356,7 @@ def test_series_job_builds_episode_relpaths(monkeypatch):
 def test_series_job_requires_episodes(monkeypatch):
     _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "series", "title": "Breaking Bad",
         "episodes": [],
     })
@@ -365,7 +367,7 @@ def test_series_job_rejects_a_repeated_episode_number(monkeypatch):
     """Two titles on the same slot would silently overwrite each other."""
     _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "series", "title": "Breaking Bad",
         "year": 2008, "tmdb_id": 1396,
         "episodes": [
@@ -381,7 +383,7 @@ def test_series_job_allows_one_title_in_two_episode_slots(monkeypatch):
     """A double-length title legitimately covers two episodes."""
     _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "series", "title": "Breaking Bad",
         "year": 2008, "tmdb_id": 1396,
         "episodes": [
@@ -395,7 +397,7 @@ def test_series_job_allows_one_title_in_two_episode_slots(monkeypatch):
 def test_series_job_allows_the_same_number_in_different_seasons(monkeypatch):
     _fresh_manager(monkeypatch)
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
-    resp = TestClient(main.app).post("/api/jobs", json={
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/jobs", json={
         "drive": "/dev/sr0", "kind": "series", "title": "Breaking Bad",
         "year": 2008, "tmdb_id": 1396,
         "episodes": [
@@ -406,11 +408,11 @@ def test_series_job_allows_the_same_number_in_different_seasons(monkeypatch):
     assert resp.status_code == 201
 
 
-def test_health_reports_handbrake_and_destination(monkeypatch):
+def test_health_reports_handbrake_and_destination(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_load_config",
-                        lambda: _cfg(destination_kind="local", local_path="/tmp/x"))
+                        lambda: _cfg(destination_kind="local", local_path=str(tmp_path)))
     monkeypatch.setattr(main, "_find_handbrake", lambda cfg: "/usr/bin/HandBrakeCLI")
-    body = TestClient(main.app).get("/api/health").json()
+    body = TestClient(main.app, base_url=BASE_URL).get("/api/health").json()
     assert body["binaries"] == {"handbrake": True}
     assert "makemkv" not in body["binaries"]
     assert body["destination_ok"] is True
@@ -423,7 +425,7 @@ def test_health_reports_libdvdcss_presence(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
     monkeypatch.setattr(main, "_find_handbrake", lambda cfg: "/usr/bin/HandBrakeCLI")
     monkeypatch.setattr(main, "_dvdcss_state", lambda: (False, "put the DLL in X"))
-    body = TestClient(main.app).get("/api/health").json()
+    body = TestClient(main.app, base_url=BASE_URL).get("/api/health").json()
     assert body["dvdcss_ok"] is False
     assert body["dvdcss_hint"] == "put the DLL in X"
     assert body["ok"] is False  # encrypted DVDs cannot be read without it
@@ -433,14 +435,14 @@ def test_health_carries_no_hint_when_libdvdcss_is_present(monkeypatch):
     monkeypatch.setattr(main, "_load_config", lambda: _cfg())
     monkeypatch.setattr(main, "_find_handbrake", lambda cfg: "/usr/bin/HandBrakeCLI")
     monkeypatch.setattr(main, "_dvdcss_state", lambda: (True, ""))
-    body = TestClient(main.app).get("/api/health").json()
+    body = TestClient(main.app, base_url=BASE_URL).get("/api/health").json()
     assert body["dvdcss_ok"] is True
     assert body["dvdcss_hint"] == ""
 
 
 def test_there_is_no_libdvdcss_install_endpoint():
     """VideoLAN ships source only, so the app can never fetch it."""
-    resp = TestClient(main.app).post("/api/setup/libdvdcss")
+    resp = TestClient(main.app, base_url=BASE_URL).post("/api/setup/libdvdcss")
     assert resp.status_code == 404
 
 
@@ -475,3 +477,46 @@ def test_dvdcss_state_survives_a_broken_backend(monkeypatch):
     ok, hint = main._dvdcss_state()
     assert ok is False
     assert "no ctypes" in hint
+
+
+# ------------------------------------------------- drive in use, host header
+
+
+def test_titles_is_refused_while_the_drive_is_encoding(monkeypatch):
+    mgr = _fresh_manager(monkeypatch)
+    monkeypatch.setattr(mgr, "is_reading", lambda device: device == "/dev/sr0")
+    resp = TestClient(main.app, base_url=BASE_URL).get(
+        "/api/titles", params={"device": "/dev/sr0"})
+    assert resp.status_code == 409
+
+
+def test_foreign_host_header_is_refused():
+    """DNS rebinding: a web page pointing its own name at 127.0.0.1."""
+    client = TestClient(main.app, base_url="http://evil.example:8642")
+    assert client.get("/api/config").status_code == 400
+
+
+# ------------------------------------------------------------- TMDb queries
+
+
+@pytest.mark.parametrize(("typed", "hits", "expected"), [
+    # A person's text goes out untouched ...
+    ("Blade Runner 2049", {"Blade Runner 2049"}, ["Blade Runner 2049"]),
+    # ... and falls back to the cleaned form only when that finds nothing.
+    ("Breaking Bad: Season 1", set(), ["Breaking Bad: Season 1", "Breaking Bad"]),
+    # Disc labels are cleaned right away.
+    ("THE_MATRIX_16X9", set(), ["The Matrix"]),
+])
+def test_tmdb_search_query_cleaning(monkeypatch, typed, hits, expected):
+    from app import metadata as md
+
+    asked: list[str] = []
+
+    def search(key, q):
+        asked.append(q)
+        return [md.MovieMatch(1, q, q, None, "")] if q in hits else []
+
+    monkeypatch.setattr(main, "_load_config", lambda: _cfg(tmdb_api_key="k"))
+    monkeypatch.setattr(md, "search_movies", search)
+    TestClient(main.app, base_url=BASE_URL).get("/api/tmdb/search", params={"q": typed})
+    assert asked == expected

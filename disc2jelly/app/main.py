@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, Field
 
 from .jobs import JobManager
@@ -27,6 +28,9 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 HOST = "127.0.0.1"
 PORT = 8642
 MASKED = "********"
+HEARTBEAT_S = 15
+
+_server: Any = None  # the running uvicorn.Server, set by main()
 
 # ------------------------------------------------------------------ config
 # Lazy accessors — config.py is Coder A's module; imported per call so the app
@@ -53,6 +57,10 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Disc2Jelly", lifespan=lifespan)
+# There is no login, so a web page that rebinds its own DNS name to 127.0.0.1
+# could drive this API, handbrake_path (what gets executed) included. Its
+# requests still carry its own name in the Host header.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=[HOST, "localhost"])
 
 
 # ------------------------------------------------------------------ helpers
@@ -168,7 +176,7 @@ def _check_destination(cfg: Any) -> bool | None:
     try:
         from . import destination  # lazy
 
-        destination.for_config(cfg)
+        destination.for_config(cfg).check()
         return True
     except Exception:
         return False
@@ -188,6 +196,10 @@ def drives():
 @app.get("/api/titles")
 def titles(device: str = Query(min_length=1)):
     """Scan one optical device for titles. `device` is "/dev/sr0" or "D:\\"."""
+    if manager.is_reading(device):
+        # The page scans on every load; a second reader would make the drive
+        # seek back and forth under the running encode.
+        return _err("this drive is busy copying a disc — look again when it is done", 409)
     try:
         cfg = _load_config()
         hb = _find_handbrake(cfg)
@@ -219,15 +231,17 @@ def tmdb_search(q: str = Query(min_length=1), kind: str = "movie"):
             return _err("TMDb API key not configured — open Settings", 400)
         from . import metadata  # lazy
 
+        search = metadata.search_shows if kind == "tv" else metadata.search_movies
         # clean_query turns raw disc labels ("THE_MATRIX_16X9") into a useful
-        # search string; harmless for already-clean manual queries.
-        try:
-            query = metadata.clean_query(q) or q
-        except Exception:
-            query = q
-        if kind == "tv":
-            return [_serialize_dc(s) for s in metadata.search_shows(key, query)]
-        return [_serialize_dc(m) for m in metadata.search_movies(key, query)]
+        # search string, but drops years and words like "Part" that belong to
+        # real titles ("Blade Runner 2049"). So text a person typed is tried
+        # as it stands first.
+        cleaned = metadata.clean_query(q) or q
+        typed = "_" not in q and q != q.upper()
+        found = search(key, q) if typed else []
+        if not found and not (typed and cleaned == q):
+            found = search(key, cleaned)
+        return [_serialize_dc(m) for m in found]
     except Exception as exc:
         return _err(f"TMDb search failed: {exc}", 502)
 
@@ -356,16 +370,25 @@ async def events(request: Request):
         try:
             for ev in manager.last_events():
                 yield f"data: {json.dumps(ev)}\n\n"
+            idle = 0
             while True:
+                # An open browser tab would otherwise hold up Ctrl+C for good.
+                if _server is not None and _server.should_exit:
+                    break
                 if await request.is_disconnected():
                     break
                 try:
                     # Offloaded so client disconnects (which close this
                     # generator) do not strand a blocking worker thread.
-                    ev = await asyncio.to_thread(q.get, True, 15)
+                    # The short wait bounds how long shutdown is held up.
+                    ev = await asyncio.to_thread(q.get, True, 1)
+                    idle = 0
                     yield f"data: {json.dumps(ev)}\n\n"
                 except queue.Empty:
-                    yield ": heartbeat\n\n"
+                    idle += 1
+                    if idle >= HEARTBEAT_S:
+                        idle = 0
+                        yield ": heartbeat\n\n"
         finally:
             manager.unsubscribe(q)
 
@@ -522,7 +545,14 @@ def main() -> None:
     # uvicorn import this module a second time, and the served copy would have
     # its own JobManager — the one started above would sit idle. It also does
     # not resolve inside the frozen build.
-    uvicorn.run(app, host=HOST, port=PORT, log_level="info")
+    global _server
+    config = uvicorn.Config(app, host=HOST, port=PORT, log_level="info",
+                            timeout_graceful_shutdown=5)
+    _server = uvicorn.Server(config)
+    try:
+        _server.run()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

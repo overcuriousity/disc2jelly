@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import threading
 
 import pytest
@@ -95,7 +96,16 @@ def test_constructor_requires_url():
 
 def test_basic_auth_configured(monkeypatch):
     client, _ = make_client(monkeypatch, ok_handler)
-    assert client.session.auth == (USER, "secret")
+    assert client.session.auth == (USER.encode(), b"secret")
+
+
+def test_basic_auth_is_utf8_not_latin1():
+    """requests would encode a str password as Latin-1, which servers reject."""
+    client = WebDAVClient("https://nas.example/dav", "jörg", "schlüssel€")
+    req = client.session.prepare_request(requests.Request("GET", client.base_url))
+    scheme, _, token = req.headers["Authorization"].partition(" ")
+    assert scheme == "Basic"
+    assert base64.b64decode(token).decode("utf-8") == "jörg:schlüssel€"
 
 
 def test_uploads_root_derivation():
@@ -511,3 +521,20 @@ def test_chunked_upload_cancel_before_move_aborts(monkeypatch, tmp_path, tiny_li
         client.upload(local, DEST_REL, None, cancel, "j")
     assert "MOVE" not in methods(server)
     assert methods(server)[-1] == "DELETE"
+
+
+# ---------------------------------------------------------------------------
+# preflight
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("status", [401, 404])
+def test_preflight_raises_when_an_upload_cannot_succeed(monkeypatch, status):
+    client, _ = make_client(monkeypatch, lambda *a: FakeResponse(status))
+    with pytest.raises(WebDAVError, match=str(status)):
+        client.preflight()
+
+
+@pytest.mark.parametrize("status", [207, 405])
+def test_preflight_tolerates_servers_without_propfind(monkeypatch, status):
+    client, _ = make_client(monkeypatch, lambda *a: FakeResponse(status))
+    client.preflight()

@@ -6,8 +6,9 @@ Windows: kernel32 ``GetLogicalDrives`` / ``GetDriveTypeW`` (DRIVE_CDROM = 5) /
 ``GetVolumeInformationW``. The volume label doubles as the disc label, which is
 what feeds the TMDb query.
 
-Linux: ``/dev/sr*`` for the nodes, ``/sys/block/<name>/size`` for media presence
-(0 sectors = empty tray), ``/dev/disk/by-label/`` symlinks for the label.
+Linux: ``/dev/sr*`` for the nodes, the ``CDROM_DRIVE_STATUS`` ioctl for media
+presence (``/sys/block/<name>/size`` when the node cannot be opened),
+``/dev/disk/by-label/`` symlinks for the label.
 
 ``list_drives`` never raises — a broken backend yields [] and the caller emits
 the error event, matching the old disc.py contract.
@@ -16,6 +17,8 @@ the error event, matching the old disc.py contract.
 from __future__ import annotations
 
 import ctypes
+import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +30,17 @@ DEV_ROOT = Path("/dev")
 SYS_BLOCK = Path("/sys/block")
 BY_LABEL = Path("/dev/disk/by-label")
 
+# <linux/cdrom.h>
+CDROM_DRIVE_STATUS = 0x5326
+CDSL_CURRENT = 0x7FFFFFFF
+CDS_NO_DISC, CDS_TRAY_OPEN, CDS_DRIVE_NOT_READY, CDS_DISC_OK = 1, 2, 3, 4
+
+# Capacity the kernel's sr driver assumes when it cannot read one, i.e. when
+# the tray is empty (drivers/scsi/sr.c). lsblk shows it as "1024M".
+SR_PLACEHOLDER_SECTORS = 0x1FFFFF
+
+SEM_FAILCRITICALERRORS = 0x0001
+
 
 @dataclass
 class Drive:
@@ -36,6 +50,13 @@ class Drive:
 
 
 # --- Linux -----------------------------------------------------------------
+
+
+def _decode_udev_name(name: str) -> str:
+    """Undo udev's \\xNN escaping ("BREAKING\\x20BAD" -> "BREAKING BAD")."""
+    raw = re.sub(rb"\\x([0-9a-fA-F]{2})",
+                 lambda m: bytes([int(m.group(1), 16)]), os.fsencode(name))
+    return raw.decode("utf-8", errors="replace")
 
 
 def _linux_labels(by_label: Path, devices: set[str]) -> dict[str, str]:
@@ -51,16 +72,39 @@ def _linux_labels(by_label: Path, devices: set[str]) -> dict[str, str]:
         except OSError:
             continue
         if target in devices:
-            out[target] = entry.name
+            out[target] = _decode_udev_name(entry.name)
     return out
 
 
-def _linux_has_media(sys_block: Path, name: str) -> bool:
-    """A CD-ROM block device reports size 0 while the tray is empty."""
+def _linux_drive_status(node: Path) -> int | None:
+    """CDROM_DRIVE_STATUS for `node`, None when it cannot be asked."""
     try:
-        return int((sys_block / name / "size").read_text().strip()) > 0
+        import fcntl  # POSIX only
+
+        # O_NONBLOCK opens the drive even without a disc in it.
+        fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+    except (ImportError, OSError):
+        return None
+    try:
+        return fcntl.ioctl(fd, CDROM_DRIVE_STATUS, CDSL_CURRENT)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _linux_has_media(sys_block: Path, node: Path) -> bool:
+    status = _linux_drive_status(node)
+    # "Not ready" means a disc is spinning up; an empty tray says NO_DISC.
+    if status in (CDS_DISC_OK, CDS_DRIVE_NOT_READY):
+        return True
+    if status in (CDS_NO_DISC, CDS_TRAY_OPEN):
+        return False
+    try:
+        size = int((sys_block / node.name / "size").read_text().strip())
     except (OSError, ValueError):
         return False
+    return size > 0 and size != SR_PLACEHOLDER_SECTORS
 
 
 def _list_drives_linux(
@@ -77,7 +121,7 @@ def _list_drives_linux(
     labels = _linux_labels(by_label, {str(p) for p in nodes})
     found: list[Drive] = []
     for node in nodes:
-        has_disc = _linux_has_media(sys_block, node.name)
+        has_disc = _linux_has_media(sys_block, node)
         found.append(
             Drive(
                 device=str(node),
@@ -125,7 +169,15 @@ def _list_drives_windows(kernel32: object) -> list[Drive]:
 
 
 def _windows_drives() -> list[Drive]:
-    return _list_drives_windows(ctypes.windll.kernel32)  # type: ignore[attr-defined]
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    # GetVolumeInformationW on an empty CD drive otherwise pops up a system
+    # "insert a disc" message box.
+    previous = ctypes.c_uint(0)
+    kernel32.SetThreadErrorMode(SEM_FAILCRITICALERRORS, ctypes.byref(previous))
+    try:
+        return _list_drives_windows(kernel32)
+    finally:
+        kernel32.SetThreadErrorMode(previous.value, None)
 
 
 # --- dispatch ---------------------------------------------------------------

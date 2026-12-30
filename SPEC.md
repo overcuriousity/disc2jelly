@@ -11,7 +11,7 @@ On Windows it ships as one Inno Setup installer that bundles Python and HandBrak
 - No Docker (native install; installer on Windows, start script on Linux).
 
 ## Tech stack
-- Python ≥ 3.11. Dependencies (pinned in requirements.txt): `fastapi`, `uvicorn[standard]`, `requests`, `pytest` (dev). **No other deps.** Stdlib for everything else (subprocess, threading, queue, json, re, pathlib, urllib).
+- Python ≥ 3.11. Dependencies (pinned in requirements.txt): `fastapi`, `uvicorn`, `requests`, `pytest` (dev). **No other deps.** Stdlib for everything else (subprocess, threading, queue, json, re, pathlib, urllib).
 - Frontend: single `static/index.html` + `static/app.js` + `static/style.css`. Vanilla JS, EventSource for SSE. No build step, no CDN.
 - External binaries: `HandBrakeCLI` (≥ 1.6) only — bundled by the Windows installer, distro package on Linux. Located via `config.handbrake_candidates()`, bundled copy first.
 - `libdvdcss` for CSS decryption: user-supplied DLL beside HandBrakeCLI (Windows) or a distro package (Linux). Detected, never installed — there is no official binary release, and not redistributing it also keeps distribution (legally distinct from use) off the table.
@@ -135,7 +135,7 @@ Build-time defaults live in generated `app/_baked.py` (TMDb key, destination kin
 class Drive: device: str; label: str; has_disc: bool   # device: "/dev/sr0" | "D:\\"
 def list_drives() -> list[Drive]
 ```
-No external binary and no subprocess. Windows: kernel32 `GetLogicalDrives` / `GetDriveTypeW` (DRIVE_CDROM = 5) / `GetVolumeInformationW` — the volume label doubles as the disc label and is what feeds TMDb. Linux: `/dev/sr*`, media presence from `/sys/block/<n>/size` (0 sectors = empty tray), label from the `/dev/disk/by-label` symlinks. Returns [] rather than raising.
+No external binary and no subprocess. Windows: kernel32 `GetLogicalDrives` / `GetDriveTypeW` (DRIVE_CDROM = 5) / `GetVolumeInformationW` — the volume label doubles as the disc label and is what feeds TMDb. Linux: `/dev/sr*`, media presence from the `CDROM_DRIVE_STATUS` ioctl (fallback `/sys/block/<n>/size`; an empty tray reads as 0 or the kernel's 0x1fffff placeholder), label from the `/dev/disk/by-label` symlinks. Returns [] rather than raising.
 
 ### Title enumeration (`scan.py`)
 ```python
@@ -162,19 +162,20 @@ Detection only — this module never installs anything. Windows: `libdvdcss-2.dl
 ### Destinations (`destination.py`)
 ```python
 class Destination(Protocol):
+    def check(self) -> None    # raises when unusable; run before encoding starts
     def send(self, src: Path, rel_dest: str, emit, cancel, job_id: str) -> None
 class LocalDestination:  root: Path    # DEFAULT_LOCAL_ROOT = ~/Videos/Disc2Jelly
 class WebDavDestination: client        # wraps webdav.WebDAVClient unchanged
 def for_config(cfg) -> Destination
 ```
-`LocalDestination` copies in 4 MiB chunks with the same 8 MiB progress granularity as the WebDAV path, honours the cancel event, removes a partial file on failure, and **refuses any relpath that resolves outside the root**.
+`LocalDestination` copies in 4 MiB chunks with the same 8 MiB progress granularity as the WebDAV path, honours the cancel event, writes to `<name>.part` and renames when complete (so a failed re-rip never damages an existing file), requires an absolute root, and **refuses any relpath that resolves outside the root**.
 
 ### HandBrake wrapper (`handbrake.py`)
 ```python
 def encode(handbrake_path: str, src: Path, dst: Path, profile: str,
            quality: int, emit, cancel: threading.Event) -> Path
 ```
-- HEVC: `--encoder x265 --quality <q> --all-audio --all-subtitles --markers`; H.264: `--encoder x264 --quality <q> --all-audio --all-subtitles --markers`. Always `--format av_mkv`. No burn-in. Env: `LC_ALL=C`.
+- HEVC: `--encoder x265 --quality <q>`; H.264: `--encoder x264 --quality <q>`. Always `--format av_mkv --all-audio --aencoder copy --audio-fallback flac16 --all-subtitles --markers --comb-detect --decomb`. Without `--aencoder` HandBrakeCLI downmixes to lossy stereo. No burn-in. Env: `LC_ALL=C`.
 - Progress lines (verified, info.md §2): `Encoding: task <n> of <total>, <pct> %` with OPTIONAL suffix ` (<fps> fps, avg <avg> fps, ETA <HH>h<MM>m<SS>s)`; task word may also be `Muxing:` (treat as ≥99% encode, emit stage "ENCODE" detail "Finalizing"). Regex (stats group optional): `(Encoding|Muxing): task (\d+) of (\d+), (\d+\.?\d*) %( \(([\d.]+) fps, avg ([\d.]+) fps, ETA ([\dhms]+)\))?`
 - **Split stdout buffer on BOTH `\r` and `\n`** (tty uses `\r`; pipes newlines). On Windows non-progress log lines may not reach the pipe — never depend on them.
 - Scan phase lines (`Scanning title ...`) → emit stage "ENCODE", percent null, detail "Analyzing source".
@@ -209,6 +210,7 @@ class WebDAVClient:
     def __init__(self, base_url: str, user: str, password: str): ...
     def ensure_dirs(self, rel_dir: str) -> None      # iterative MKCOL per segment; 405=exists ok, 409=parent missing (create parents first)
     def upload(self, local: Path, rel_dest: str, emit, cancel, job_id: str) -> None  # percent events stage "UPLOAD"
+    def preflight(self) -> None                      # raises on no connection, 401, 404
     def test_connection(self) -> tuple[bool, str]    # PROPFIND Depth:0 on base_url; returns (ok, message)
 ```
 - **URL-encode every path segment** (spaces, non-ASCII). Auth: HTTP Basic (recommend app passwords in README).
@@ -234,7 +236,7 @@ GET  /                       → static/index.html
 GET  /api/health             → {ok, binaries:{handbrake}, destination_ok, dvdcss_ok,
                                 dvdcss_hint, tmdb_key_set, config_ok}
 GET  /api/drives             → list[Drive] (rescans every call)
-GET  /api/titles?device=...  → list[Title]  (503 if HandBrakeCLI missing)
+GET  /api/titles?device=...  → list[Title]  (503 if HandBrakeCLI missing, 409 while a job encodes from it)
 GET  /api/disc/hint?label=   → DiscHint {kind, title, season, disc}
 GET  /api/tmdb/search?q=&kind=movie|tv → list[MovieMatch|ShowMatch]
 GET  /api/tmdb/tv/{id}/season/{n}      → list[EpisodeInfo]

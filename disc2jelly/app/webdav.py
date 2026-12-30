@@ -108,7 +108,10 @@ class WebDAVClient:
         self.base_url = base_url.rstrip("/")
         self.user = user or ""
         self.session = requests.Session()
-        self.session.auth = (self.user, password or "")
+        # requests encodes str credentials as Latin-1; servers expect UTF-8
+        # (RFC 7617), so an umlaut in the password would be a 401.
+        self.session.auth = (self.user.encode("utf-8"),
+                             (password or "").encode("utf-8"))
 
     # ------------------------------------------------------------------
     # URL helpers
@@ -292,6 +295,18 @@ class WebDAVClient:
             raise WebDAVError("Upload cancelled") from exc
 
         self._emit(emit, job_id, "done", 100.0, f"Uploaded {name}")
+
+    def preflight(self) -> None:
+        """Raise when an upload is certain to fail.
+
+        Narrower than test_connection(): only an unreachable server, rejected
+        credentials or a missing base folder count, because some plain servers
+        accept PUT but answer PROPFIND with an error.
+        """
+        resp = self._request("PROPFIND", self.base_url, "Connection check",
+                             headers={"Depth": "0"})
+        if resp.status_code in (401, 404):
+            self._raise_for_status(resp, "Connection check")
 
     def test_connection(self) -> tuple[bool, str]:
         """PROPFIND Depth:0 on base_url; (ok, human-readable message)."""
