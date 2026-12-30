@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -115,3 +116,11 @@ def test_linux_launcher_is_executable_and_windows_launcher_is_crlf():
     if sys.platform != "win32":
         assert os.access(REPO / "disc2jelly" / "start_linux.sh", os.X_OK)
     assert "*.bat text eol=crlf" in (REPO / ".gitattributes").read_text()
+
+
+def test_installer_comments_contain_no_braces():
+    """Pascal comments do not nest: "{ see {userdocs} }" ends at the first "}"."""
+    code = ISS.split("[Code]", 1)[1]
+    without_strings = re.sub(r"'[^'\n]*'", "''", code)
+    without_comments = re.sub(r"\{[^}]*\}", "", without_strings)
+    assert "{" not in without_comments and "}" not in without_comments
