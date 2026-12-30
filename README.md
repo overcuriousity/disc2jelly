@@ -152,7 +152,7 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 
 ## Encoding defaults
 
-- Container: MKV. Video: x265 RF 18 (HEVC) or x264 RF 16. Audio: all tracks passed through unchanged (surround included); LPCM and MP2 become lossless FLAC where they cannot be. Subtitles: all, none burned in. Chapter markers kept.
+- Container: MKV. Video: x265 RF 18 (HEVC) or x264 RF 16. Audio: all tracks passed through unchanged (surround included); LPCM and MP2 become lossless FLAC where they cannot be. Every surround track also gets a stereo version (AAC 192 kbit/s) in front of it, so players start with stereo; pick "Surround" for 5.1. Subtitles: all, none burned in. Chapter markers kept.
 - The defaults are tuned for DVD, the only source this app handles. RF is
   relative to resolution: at 576 lines every pixel covers far more screen than
   at 1080p, so artefacts that stay invisible at RF 22 on HD show up here. RF 18

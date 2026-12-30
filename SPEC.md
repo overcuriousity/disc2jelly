@@ -149,6 +149,7 @@ No external binary and no subprocess. Windows: kernel32 `GetLogicalDrives` / `Ge
 class Title: index: int; name: str; duration_s: int; chapters: int
               size_bytes: int|None; duplicate_of: int|None
 def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Title]
+def audio_channels(handbrake_path, device, title, cancel=None) -> list[int]   # channels per audio track
 def main_feature(titles: list[Title]) -> Title|None
 ```
 Runs `HandBrakeCLI -i <device> --title 0 --scan --json` and decodes the `JSON Title Set:` block out of the surrounding libhb log. Title indices are **1-based**; there is no per-title byte size, so `size_bytes` is always None. Every call has a timeout. A disc without usable titles returns []; HandBrake not starting or not finishing raises `ScanError`. On Windows without `libdvdcss-2.dll`, scan and encode both read `X:\VIDEO_TS` instead of `X:\`: only libdvdcss can open the bare drive.
@@ -181,7 +182,7 @@ def for_config(cfg) -> Destination
 def encode(handbrake_path: str, src: Path, dst: Path, profile: str,
            quality: int, emit, cancel: threading.Event) -> Path
 ```
-- HEVC: `--encoder x265 --quality <q>`; H.264: `--encoder x264 --quality <q>`. Always `--format av_mkv --all-audio --aencoder copy --audio-fallback flac16 --all-subtitles --markers --comb-detect --decomb --crop 0:0:0:0`. Without `--aencoder` HandBrakeCLI downmixes to lossy stereo. No cropping: Fedora's HandBrake 1.12.0 (built against the system FFmpeg) ignores the crop offset and loses picture. No burn-in. Env: `LC_ALL=C`.
+- HEVC: `--encoder x265 --quality <q>`; H.264: `--encoder x264 --quality <q>`. Always `--format av_mkv --audio-fallback flac16 --all-subtitles --markers --comb-detect --decomb --crop 0:0:0:0`. Audio (`audio_args()`): the title's tracks are read with `scan.audio_channels()`, then listed one by one — each as `copy`, and one with more than two channels also as `av_aac` stereo in front of it. `--all-audio` with two encoders does not do that: only the first track gets both. Without `--aencoder` HandBrakeCLI downmixes to lossy stereo. No cropping: Fedora's HandBrake 1.12.0 (built against the system FFmpeg) ignores the crop offset and loses picture. No burn-in. Env: `LC_ALL=C`.
 - Progress lines (verified, info.md §2): `Encoding: task <n> of <total>, <pct> %` with OPTIONAL suffix ` (<fps> fps, avg <avg> fps, ETA <HH>h<MM>m<SS>s)`; task word may also be `Muxing:` (treat as ≥99% encode, emit stage "ENCODE" detail "Finalizing"). Regex (stats group optional): `(Encoding|Muxing): task (\d+) of (\d+), (\d+\.?\d*) %( \(([\d.]+) fps, avg ([\d.]+) fps, ETA ([\dhms]+)\))?`
 - **Split stdout buffer on BOTH `\r` and `\n`** (tty uses `\r`; pipes newlines). On Windows non-progress log lines may not reach the pipe — never depend on them.
 - Scan phase lines (`Scanning title ...`) → emit stage "ENCODE", percent null, detail "Analyzing source".

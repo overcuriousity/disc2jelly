@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -13,22 +15,38 @@ FIXTURES = Path(__file__).parent / "fixtures"
 SCAN_OUTPUT = (FIXTURES / "handbrake_scan_output.txt").read_text(encoding="utf-8")
 
 
-class _Completed:
-    def __init__(self, stdout: str, returncode: int = 0) -> None:
+class _Process:
+    """A HandBrakeCLI that prints `stdout`, or never finishes when it is None."""
+
+    def __init__(self, stdout: str | None) -> None:
         self.stdout = stdout
-        self.returncode = returncode
+        self.terminated = False
+
+    def communicate(self, timeout=None):  # noqa: ANN001, ANN201
+        assert timeout is not None, "every call must have a timeout"
+        if self.stdout is None:
+            raise subprocess.TimeoutExpired(cmd="HandBrakeCLI", timeout=timeout)
+        return self.stdout, ""
+
+    def poll(self):  # noqa: ANN201
+        return None if self.stdout is None and not self.terminated else 0
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def wait(self, timeout=None):  # noqa: ANN001, ANN201
+        return 0
 
 
 def _mock_run(monkeypatch: pytest.MonkeyPatch, stdout: str) -> list[list[str]]:
     calls: list[list[str]] = []
 
-    def fake_run(args, **kwargs):  # noqa: ANN001, ANN202
+    def fake_popen(args, **kwargs):  # noqa: ANN001, ANN202
         calls.append(list(args))
         kwargs_seen.append(kwargs)
-        assert kwargs.get("timeout") is not None, "every call must have a timeout"
-        return _Completed(stdout)
+        return _Process(stdout)
 
-    monkeypatch.setattr(scan.subprocess, "run", fake_run)
+    monkeypatch.setattr(scan.subprocess, "Popen", fake_popen)
     return calls
 
 
@@ -166,18 +184,48 @@ def test_missing_binary_is_not_an_empty_disc(monkeypatch: pytest.MonkeyPatch) ->
     def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
         raise OSError("no such binary")
 
-    monkeypatch.setattr(scan.subprocess, "run", boom)
+    monkeypatch.setattr(scan.subprocess, "Popen", boom)
     with pytest.raises(scan.ScanError, match="no such binary"):
         scan.scan_titles("/missing/HandBrakeCLI", "/dev/sr0", 600)
 
 
 def test_timeout_is_not_an_empty_disc(monkeypatch: pytest.MonkeyPatch) -> None:
-    def slow(*a, **k):  # noqa: ANN002, ANN003, ANN202
-        raise subprocess.TimeoutExpired(cmd="HandBrakeCLI", timeout=120)
-
-    monkeypatch.setattr(scan.subprocess, "run", slow)
+    proc = _Process(None)
+    monkeypatch.setattr(scan.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(scan, "SCAN_TIMEOUT_S", 0)
     with pytest.raises(scan.ScanError, match="did not finish"):
         scan.scan_titles("HandBrakeCLI", "/dev/sr0", 600)
+    assert proc.terminated
+
+
+# --- audio tracks -----------------------------------------------------------
+
+
+def _title_set(*titles: dict) -> str:
+    return "log line\nJSON Title Set: " + json.dumps({"TitleList": list(titles)})
+
+
+def test_audio_channels_of_one_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _mock_run(monkeypatch, _title_set(
+        {"Index": 4, "AudioList": [{"ChannelCount": 6}, {"ChannelCount": 2}]}))
+    assert scan.audio_channels("HandBrakeCLI", "/dev/sr0", 4) == [6, 2]
+    assert calls[0][calls[0].index("--title") + 1] == "4"
+
+
+def test_audio_channels_of_an_unreadable_title(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_run(monkeypatch, _title_set())
+    with pytest.raises(scan.ScanError, match="title 4"):
+        scan.audio_channels("HandBrakeCLI", "/dev/sr0", 4)
+
+
+def test_reading_the_audio_tracks_can_be_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    proc = _Process(None)
+    monkeypatch.setattr(scan.subprocess, "Popen", lambda *a, **k: proc)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(scan.ScanError):
+        scan.audio_channels("HandBrakeCLI", "/dev/sr0", 1, cancel)
+    assert proc.terminated
 
 
 def test_output_without_json_marker_returns_empty(

@@ -103,10 +103,12 @@ def main() -> None:
            "the picture is complete, black bars included")
     for codec, what in ((b"V_MPEGH/ISO/HEVC", "video is HEVC"),
                         (b"A_AC3", "AC-3 audio is passed through"),
+                        (b"A_AAC", "surround has a stereo version"),
                         (b"A_FLAC", "LPCM audio becomes FLAC"),
                         (b"S_VOBSUB", "subtitles are kept"),
                         (b"mkvmerge", "the file was rewritten by mkvmerge")):
         expect(codec in head, what)
+    expect(head.index(b"A_AAC") < head.index(b"A_AC3"), "stereo comes first")
 
 
 if __name__ == "__main__":

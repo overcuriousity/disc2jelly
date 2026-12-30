@@ -156,7 +156,7 @@ def _resolve_handbrake(cfg: Any) -> str:
 
 def _default_stages(cfg: Any) -> StageFuncs:
     """Build the real pipeline stages from the current config (lazy imports)."""
-    from . import config, destination, drives, handbrake, remux  # lazy by design
+    from . import config, destination, drives, handbrake, remux, scan  # lazy by design
 
     hb_path = _resolve_handbrake(cfg)
     mkvmerge = config.resolve_mkvmerge(cfg)
@@ -164,8 +164,10 @@ def _default_stages(cfg: Any) -> StageFuncs:
 
     def encode(source: str, title_index: int, dst: Path, profile: str,
                quality: int, emit: EmitFn, cancel: threading.Event) -> Path:
+        emit({"status": "running", "percent": None, "detail": "Analyzing source"})
+        channels = scan.audio_channels(hb_path, source, title_index, cancel)
         return handbrake.encode(hb_path, source, title_index, dst, profile,
-                                quality, emit, cancel)
+                                quality, emit, cancel, channels)
 
     def send(local: Path, rel_dest: str, emit: EmitFn,
              cancel: threading.Event, job_id: str) -> None:

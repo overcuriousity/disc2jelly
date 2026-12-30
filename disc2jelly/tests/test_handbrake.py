@@ -389,3 +389,17 @@ def test_windows_child_finds_the_dll_beside_the_app(windows):
     dirs = handbrake.child_env()["PATH"].split(os.pathsep)
     assert dirs[0] == str(windows)
     assert dirs[-1] == str(windows / "elsewhere")
+
+
+def test_surround_tracks_also_get_a_stereo_version_in_front() -> None:
+    args = handbrake.audio_args([6, 2, 6])
+    assert dict(zip(args[::2], args[1::2])) == {
+        "--audio": "1,1,2,3,3",
+        "--aencoder": "av_aac,copy,copy,av_aac,copy",
+        "--mixdown": "stereo,none,none,stereo,none",
+        "--ab": "192,auto,auto,192,auto",
+    }
+
+
+def test_a_title_without_known_audio_keeps_everything() -> None:
+    assert handbrake.audio_args([]) == ["--all-audio", "--aencoder", "copy"]

@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 
-from .handbrake import NO_WINDOW, child_env, disc_source
+from .handbrake import NO_WINDOW, child_env, disc_source, terminate
 
 SCAN_TIMEOUT_S = 300  # a slow DVD drive spins up and reads previews for minutes
 JSON_MARKER = "JSON Title Set:"
@@ -83,12 +85,13 @@ def _mark_duplicates(titles: list[Title]) -> None:
             seen[key] = title.index
 
 
-def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Title]:
-    """List titles on the disc in `device`, filtered to duration >= min_seconds."""
+def _scan(handbrake_path: str, device: str, title: int,
+          cancel: threading.Event | None = None) -> list[dict]:
+    """HandBrake's title list for `device`; title 0 = all."""
     cmd = [handbrake_path, "-i", disc_source(handbrake_path, device),
-           "--title", "0", "--scan", "--json"]
+           "--title", str(title), "--scan", "--json"]
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -100,24 +103,43 @@ def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Titl
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=SCAN_TIMEOUT_S,
             env=child_env(),
             creationflags=NO_WINDOW,
         )
     except OSError as exc:
         raise ScanError(f"could not start HandBrake: {exc}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ScanError("the drive did not finish reading the disc within "
-                        f"{SCAN_TIMEOUT_S // 60} minutes") from exc
+    deadline = time.monotonic() + SCAN_TIMEOUT_S
+    try:
+        while True:
+            try:
+                stdout, _ = proc.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired as exc:
+                if cancel is not None and cancel.is_set():
+                    raise ScanError("cancelled") from exc
+                if time.monotonic() > deadline:
+                    raise ScanError("the drive did not finish reading the disc within "
+                                    f"{SCAN_TIMEOUT_S // 60} minutes") from exc
+    finally:
+        terminate(proc)
+    data = _extract_json(stdout) or {}
+    return [t for t in data.get("TitleList") or [] if isinstance(t, dict)]
 
-    data = _extract_json(proc.stdout)
-    if data is None:
-        return []
 
+def audio_channels(handbrake_path: str, device: str, title: int,
+                   cancel: threading.Event | None = None) -> list[int]:
+    """Channel count of every audio track of one title, in disc order."""
+    for entry in _scan(handbrake_path, device, title, cancel):
+        if entry.get("Index") == title:
+            return [int(track.get("ChannelCount") or 0)
+                    for track in entry.get("AudioList") or []]
+    raise ScanError(f"title {title} could not be read from the disc")
+
+
+def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Title]:
+    """List titles on the disc in `device`, filtered to duration >= min_seconds."""
     titles: list[Title] = []
-    for entry in data.get("TitleList") or []:
-        if not isinstance(entry, dict):
-            continue
+    for entry in _scan(handbrake_path, device, 0):
         try:
             index = int(entry["Index"])
         except (KeyError, TypeError, ValueError):

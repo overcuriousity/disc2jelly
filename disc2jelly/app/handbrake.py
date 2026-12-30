@@ -21,7 +21,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from . import config, dvdcss
 
@@ -35,6 +35,7 @@ SCAN_RE = re.compile(r"Scanning title \d+ of \d+")
 # its own black window — and closing that window kills the encode.
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+STEREO_KBPS = "192"
 ERROR_TAIL_LINES = 20  # HandBrake log lines surfaced when an encode fails
 
 
@@ -113,6 +114,25 @@ def terminate(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
             pass
 
 
+def audio_args(channels: Sequence[int]) -> list[str]:
+    """Arguments for a title whose audio tracks have these channel counts.
+
+    Every track is passed through. A surround track also gets a stereo mix,
+    placed before it: left to a stereo TV or a player, the downmix often sounds
+    poor. The first track of the file is its default.
+    """
+    out: list[tuple[int, str, str, str]] = []
+    for number, count in enumerate(channels, start=1):
+        if count > 2:
+            out.append((number, "av_aac", "stereo", STEREO_KBPS))
+        out.append((number, "copy", "none", "auto"))
+    if not out:
+        return ["--all-audio", "--aencoder", "copy"]
+    tracks, encoders, mixdowns, rates = zip(*out)
+    return ["--audio", ",".join(map(str, tracks)), "--aencoder", ",".join(encoders),
+            "--mixdown", ",".join(mixdowns), "--ab", ",".join(rates)]
+
+
 def encode(
     handbrake_path: str,
     source: str | Path,
@@ -122,6 +142,7 @@ def encode(
     quality: int,
     emit: Callable[[dict], None],
     cancel: threading.Event,
+    audio_channels: Sequence[int] = (),
 ) -> Path:
     """Encode one title of `source` to `dst` (MKV). Returns dst on success.
 
@@ -133,6 +154,8 @@ def encode(
     indeterminate "Analyzing source" during scan, then percent/fps/eta
     from progress lines, "Finalizing" for Muxing. Raises EncodeError on
     non-zero exit, missing output, or cancel.
+
+    audio_channels: see audio_args() and scan.audio_channels().
     """
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -151,11 +174,9 @@ def encode(
         encoder,
         "--quality",
         str(quality),
-        "--all-audio",
-        # Without an explicit encoder HandBrakeCLI falls back to its "CLI
-        # Default" preset: lossy re-encode plus a stereo downmix, 5.1 included.
-        "--aencoder",
-        "copy",
+        # Explicit encoders: otherwise HandBrakeCLI falls back to its "CLI
+        # Default" preset and keeps nothing but a lossy stereo downmix.
+        *audio_args(audio_channels),
         # DVD LPCM cannot be passed through; FLAC keeps it lossless.
         "--audio-fallback",
         "flac16",

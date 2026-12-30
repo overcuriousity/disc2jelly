@@ -282,11 +282,13 @@ def test_job_serializes_targets_and_display_title(tmp_path):
 
 def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path):
     """_default_stages must wire handbrake.encode and destination.for_config."""
-    from app import config, destination, drives, handbrake, jobs, remux
+    from app import config, destination, drives, handbrake, jobs, remux, scan
 
     captured = {}
 
-    def fake_encode(hb_path, source, title_index, dst, profile, quality, emit, cancel):
+    def fake_encode(hb_path, source, title_index, dst, profile, quality, emit, cancel,
+                    audio_channels):
+        captured["audio"] = audio_channels
         captured["hb_path"] = hb_path
         captured["source"] = source
         captured["title_index"] = title_index
@@ -300,6 +302,7 @@ def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path
             captured["checked"] = True
 
     monkeypatch.setattr(handbrake, "encode", fake_encode)
+    monkeypatch.setattr(scan, "audio_channels", lambda hb, source, title, cancel: [6, title])
     monkeypatch.setattr(destination, "for_config", lambda cfg: FakeDest())
     monkeypatch.setattr(jobs, "_resolve_handbrake", lambda cfg: "/fake/HandBrakeCLI")
 
@@ -319,6 +322,7 @@ def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path
     assert captured["hb_path"] == "/fake/HandBrakeCLI"
     assert captured["source"] == "/dev/sr0"
     assert captured["title_index"] == 3
+    assert captured["audio"] == [6, 3]
     assert captured["sent"] == "Movies/A/A.mkv"
     stages.check()
     assert captured["checked"] is True
