@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import threading
 from pathlib import Path
 
@@ -280,6 +281,7 @@ def test_encode_accepts_a_windows_drive_root(
     dst = tmp_path / "out.mkv"
     made = _patch_popen_producing_output(monkeypatch, dst)
 
+    monkeypatch.setattr(handbrake.dvdcss, "is_available", lambda **_: True)
     handbrake.encode(
         "HandBrakeCLI", "D:\\", 1, dst, "h264", 20,
         lambda e: None, threading.Event(),
@@ -343,3 +345,46 @@ def test_failed_encode_reports_what_handbrake_said(monkeypatch, tmp_path: Path) 
         _encode(tmp_path, events)
     assert events[-1]["status"] == "error"
     assert events[-1]["log"] == "libdvdread: read error"
+
+
+# --- Windows drives -----------------------------------------------------------
+
+
+@pytest.fixture
+def windows(monkeypatch, tmp_path):
+    """Pretend to be the installed Windows app: HandBrakeCLI in _internal."""
+    internal = tmp_path / "_internal"
+    internal.mkdir()
+    monkeypatch.setattr(handbrake.sys, "platform", "win32")
+    monkeypatch.setattr(handbrake.config, "bundled_dirs", lambda: [tmp_path, internal])
+    monkeypatch.setenv("PATH", str(tmp_path / "elsewhere"))
+    return tmp_path
+
+
+@pytest.mark.parametrize("drive", ["E:\\", "E:", "e:/"])
+def test_windows_drive_without_libdvdcss_is_read_as_a_folder(windows, drive):
+    """HandBrake cannot open a bare drive there: it reports no titles at all."""
+    hb = str(windows / "_internal" / "HandBrakeCLI.exe")
+    assert handbrake.disc_source(hb, drive).upper() == "E:\\VIDEO_TS"
+
+
+@pytest.mark.parametrize("where", [".", "_internal", "elsewhere", "own"])
+def test_windows_drive_with_libdvdcss_stays_a_drive(windows, where):
+    """libdvdcss can only unlock the drive itself, never a folder on it."""
+    (windows / where).mkdir(exist_ok=True)
+    (windows / where / "libdvdcss-2.dll").touch()
+    hb = str(windows / "own" / "HandBrakeCLI.exe")
+    assert handbrake.disc_source(hb, "E:\\") == "E:\\"
+
+
+def test_other_sources_are_left_alone(windows, monkeypatch):
+    assert handbrake.disc_source("hb", "C:\\discs\\film.iso") == "C:\\discs\\film.iso"
+    monkeypatch.setattr(handbrake.sys, "platform", "linux")
+    assert handbrake.disc_source("hb", "/dev/sr0") == "/dev/sr0"
+
+
+def test_windows_child_finds_the_dll_beside_the_app(windows):
+    """The user puts the DLL beside Disc2Jelly.exe, HandBrakeCLI is in _internal."""
+    dirs = handbrake.child_env()["PATH"].split(os.pathsep)
+    assert dirs[0] == str(windows)
+    assert dirs[-1] == str(windows / "elsewhere")

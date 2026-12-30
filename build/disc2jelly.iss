@@ -104,7 +104,7 @@ begin
   if '{#DefaultLocalPath}' <> '' then
     LocalPage.Values[0] := '{#DefaultLocalPath}'
   else
-    { Not relative to {userdocs}: OneDrive often redirects Documents, and
+    { Not relative to the Documents folder: OneDrive often redirects Documents, and
       every film would then be synced to the cloud. }
     LocalPage.Values[0] := ExpandConstant('{%USERPROFILE}\Videos\Disc2Jelly');
 

@@ -145,7 +145,7 @@ class Title: index: int; name: str; duration_s: int; chapters: int
 def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Title]
 def main_feature(titles: list[Title]) -> Title|None
 ```
-Runs `HandBrakeCLI -i <device> --title 0 --scan --json` and decodes the `JSON Title Set:` block out of the surrounding libhb log. Title indices are **1-based**; there is no per-title byte size, so `size_bytes` is always None. Every call has a timeout and returns [] on failure.
+Runs `HandBrakeCLI -i <device> --title 0 --scan --json` and decodes the `JSON Title Set:` block out of the surrounding libhb log. Title indices are **1-based**; there is no per-title byte size, so `size_bytes` is always None. Every call has a timeout and returns [] on failure. On Windows without `libdvdcss-2.dll`, scan and encode both read `X:\VIDEO_TS` instead of `X:\`: only libdvdcss can open the bare drive.
 
 Titles with identical `(duration_s, chapters)` are **flagged via `duplicate_of`, not dropped** — DVDs routinely expose the main feature more than once, but on a season disc two genuine episodes could collide and losing an episode is worse than showing a greyed-out row. `main_feature` ignores flagged duplicates.
 
