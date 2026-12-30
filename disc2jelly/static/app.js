@@ -13,6 +13,7 @@ const state = {
   chosen: null,           // {tmdb_id: number|null, title: string, year: number|null}
   jobs: {},               // job_id -> {info, encPct, upPct, fps, eta, status, error}
   logLines: [],
+  lookupFailed: false,    // the last TMDb request errored
 };
 
 /* ---------------------------------------------------------------- helpers */
@@ -64,7 +65,8 @@ async function refreshHealth() {
     setDot("dot-dvdcss", h.dvdcss_ok === undefined ? null : h.dvdcss_ok);
     setDot("dot-handbrake", h.binaries && h.binaries.handbrake);
     setDot("dot-destination", h.destination_ok === null ? null : h.destination_ok);
-    setDot("dot-tmdb", h.tmdb_key_set ? true : null);
+    // A saved key is not proof that it works.
+    setDot("dot-tmdb", h.tmdb_key_set ? !state.lookupFailed : null);
     showDvdCssHint(h.dvdcss_ok === false ? (h.dvdcss_hint || "") : "");
   } catch (e) {
     ["dot-dvdcss", "dot-handbrake", "dot-destination", "dot-tmdb"]
@@ -328,12 +330,42 @@ function resetMovieChoice() {
   $("movie-search-field").hidden = true;
   $("search-results").innerHTML = "";
   $("rip-btn").disabled = true;
+  $("rip-hint").textContent = "Pick the movie above, then press the big button.";
+}
+
+/* The look-up is a convenience: without a result the name as it stands is
+   used, so the big button never depends on TMDb being reachable. */
+function useNameAsTyped(name, reason) {
+  showSearchMessage(reason);
+  state.chosen = { tmdb_id: null, title: name, year: null };
+  const el = $("chosen-movie");
+  el.textContent = "Will be saved as: " + name;
+  el.hidden = false;
+  $("rip-btn").disabled = false;
+  $("rip-hint").textContent =
+    "Ready. To add the year or change the name, search again or type it by hand.";
+}
+
+async function lookup(q) {
+  try {
+    const matches = await api(searchUrl(q));
+    state.lookupFailed = false;
+    return matches;
+  } catch (e) {
+    state.lookupFailed = true;
+    throw e;
+  } finally {
+    refreshHealth();
+  }
 }
 
 async function suggestMovie(label) {
-  if (!label) return;
+  if (!label) {
+    showMovieSearch("");
+    return;
+  }
   try {
-    const matches = await api(searchUrl(label));
+    const matches = await lookup(label);
     if (matches && matches.length > 0) {
       const m = matches[0];
       $("suggestion-title").textContent =
@@ -344,10 +376,11 @@ async function suggestMovie(label) {
       $("suggestion").hidden = false;
     } else {
       showMovieSearch(label);
+      useNameAsTyped(label, "Nothing found for this disc's name.");
     }
   } catch (e) {
-    // No API key configured or lookup failed — manual entry still works.
     showMovieSearch(label);
+    useNameAsTyped(label, e.message);
   }
 }
 
@@ -387,22 +420,32 @@ function syncDestinationFields() {
     .forEach((id) => { $(id).hidden = !webdav; });
 }
 
+/* A disabled row in the result list: errors and "nothing found". */
+function showSearchMessage(text) {
+  const li = document.createElement("li");
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.disabled = true;
+  li.appendChild(b);
+  $("search-results").replaceChildren(li);
+}
+
 async function searchMovies() {
   const q = $("movie-search").value.trim();
   if (!q) return;
   const list = $("search-results");
   list.innerHTML = "";
   try {
-    const matches = await api(searchUrl(q));
+    const matches = await lookup(q);
     if (!matches.length) {
-      const li = document.createElement("li");
-      const b = document.createElement("button");
-      b.textContent = "Nothing found — try different words, or type the name by hand below.";
-      b.disabled = true;
-      li.appendChild(b);
-      list.appendChild(li);
+      useNameAsTyped(q, "Nothing found — try different words, or type the name by hand below.");
       return;
     }
+    // There is something to pick again, so drop any stand-in name.
+    state.chosen = null;
+    $("chosen-movie").hidden = true;
+    $("rip-btn").disabled = true;
+    $("rip-hint").textContent = "Pick the movie above, then press the big button.";
     matches.slice(0, 8).forEach((m) => {
       const li = document.createElement("li");
       const b = document.createElement("button");
@@ -414,6 +457,7 @@ async function searchMovies() {
     });
   } catch (e) {
     log("Movie search failed: " + e.message);
+    useNameAsTyped(q, e.message);
   }
 }
 

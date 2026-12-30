@@ -170,6 +170,7 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 
 - **Red "Disc reader" dot**: libdvdcss is missing, and the banner names the folder it belongs in. Windows: put `libdvdcss-2.dll` there and restart. Linux: install your distro's `libdvdcss` package.
 - **Red "Movie shrinker" dot**: HandBrakeCLI not found. Linux: install it (see [Requirements](#requirements)), or set the path in Settings (`handbrake_path`).
+- **Red "Movie look-up" dot**: the last TMDb request failed; the reason is shown under the search field. Ripping still works, using the name as typed.
 - **No disc found**: Linux — check the user can access the optical drive (`cdrom` group / udev rules).
 - **Upload fails with quota/auth errors**: check Settings → Test server connection; use an app password, not your main password.
 - **Progress bar stalls on "Analyzing source"**: HandBrake is scanning the disc, normal for 1–3 min.

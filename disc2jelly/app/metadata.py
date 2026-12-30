@@ -145,7 +145,11 @@ def _tmdb_get(api_key: str, url: str, params: dict[str, str]) -> dict:
     try:
         resp = requests.get(url, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
     except requests.RequestException as exc:
-        raise MetadataError(f"TMDb request failed: {exc}") from exc
+        # The text quotes the whole URL, api_key parameter included, and ends
+        # up in the UI's log — which people paste into bug reports.
+        raise MetadataError(
+            f"TMDb request failed: {str(exc).replace(credential, '***')}"
+        ) from None
 
     if resp.status_code == 401:
         raise MetadataError(
