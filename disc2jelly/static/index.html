@@ -14,7 +14,7 @@
     <div class="health" id="health">
       <span class="dot-wrap" title="DVD decryption library (libdvdcss)">
         <span class="dot" id="dot-dvdcss"></span>Disc reader</span>
-      <span class="dot-wrap" title="Movie shrinker program (HandBrake)">
+      <span class="dot-wrap" title="Movie shrinker programs (HandBrake, mkvmerge)">
         <span class="dot" id="dot-handbrake"></span>Movie shrinker</span>
       <span class="dot-wrap" title="Where finished files are saved">
         <span class="dot" id="dot-destination"></span>Destination</span>
@@ -25,8 +25,8 @@
   </header>
 
   <main>
-    <!-- libdvdcss guidance; shown only when CSS decryption is missing ------ -->
-    <div class="banner" id="dvdcss-banner" hidden role="alert">
+    <!-- setup guidance; shown only when libdvdcss or mkvmerge is missing ---- -->
+    <div class="banner" id="setup-banner" hidden role="alert">
       <p class="banner-text"></p>
     </div>
 
@@ -225,6 +225,10 @@
         <div class="field">
           <label for="cfg-handbrake-path">HandBrake program location (optional)</label>
           <input type="text" id="cfg-handbrake-path" placeholder="auto-detect">
+        </div>
+        <div class="field">
+          <label for="cfg-mkvmerge-path">mkvmerge program location (optional)</label>
+          <input type="text" id="cfg-mkvmerge-path" placeholder="auto-detect">
         </div>
         <div class="field">
           <label for="cfg-min-title">Ignore videos shorter than (seconds)</label>

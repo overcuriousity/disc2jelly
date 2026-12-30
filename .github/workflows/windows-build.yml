@@ -71,6 +71,12 @@ jobs:
                 Where-Object { Test-Path $_ }
           if (-not $hb) { throw "HandBrakeCLI.exe is missing from the bundle" }
           Write-Host "HandBrakeCLI: $hb"
+          # It has to run on its own: the archive has DLLs we leave behind.
+          & "dist\Disc2Jelly\_internal\mkvmerge.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "the bundled mkvmerge.exe does not run" }
+          if (-not (Test-Path "dist\Disc2Jelly\_internal\MKVToolNix-COPYING.txt")) {
+            throw "the MKVToolNix licence is missing from the bundle"
+          }
           $setup = Get-ChildItem "dist\Disc2Jelly-Setup-*.exe" -ErrorAction SilentlyContinue
           if (-not $setup) { throw "Inno Setup produced no installer" }
           Write-Host "installer: $($setup.Name) ($([math]::Round($setup.Length/1MB,1)) MB)"
@@ -94,6 +100,9 @@ jobs:
                   # The bundled binary has to be the one it finds.
                   if (-not $health.binaries.handbrake) {
                     throw "the frozen app cannot see its own bundled HandBrakeCLI"
+                  }
+                  if (-not $health.binaries.mkvmerge) {
+                    throw "the frozen app cannot see its own bundled mkvmerge"
                   }
                   $ok = $true
                   break

@@ -11,7 +11,8 @@ Two differences from the MakeMKV data we replaced:
   - Title indices are 1-based (MakeMKV's were 0-based).
   - There is no per-title byte size, so ``size_bytes`` is always None.
 
-Failures return [] rather than raising, matching the old disc.py contract.
+A disc without usable titles returns []. HandBrake not running at all, or not
+finishing, raises ScanError: that is not an empty disc.
 """
 
 from __future__ import annotations
@@ -24,6 +25,10 @@ from .handbrake import NO_WINDOW, child_env, disc_source
 
 SCAN_TIMEOUT_S = 300  # a slow DVD drive spins up and reads previews for minutes
 JSON_MARKER = "JSON Title Set:"
+
+
+class ScanError(Exception):
+    """Raised when HandBrake could not be run to the end."""
 
 
 @dataclass
@@ -99,8 +104,11 @@ def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Titl
             env=child_env(),
             creationflags=NO_WINDOW,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+    except OSError as exc:
+        raise ScanError(f"could not start HandBrake: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ScanError("the drive did not finish reading the disc within "
+                        f"{SCAN_TIMEOUT_S // 60} minutes") from exc
 
     data = _extract_json(proc.stdout)
     if data is None:

@@ -17,13 +17,14 @@ datas = [
     (str(APP_ROOT / "static"), "static"),
 ]
 
-# HandBrakeCLI.exe lands next to the executable so config.bundled_dir() finds
-# it first; fetch_deps.py puts it in disc2jelly/vendor/ before the build.
+# Both land in the payload folder, where config.bundled_dirs() looks;
+# fetch_deps.py puts them in disc2jelly/vendor/ before the build.
 vendor = APP_ROOT / "vendor"
 binaries = []
-if (vendor / "HandBrakeCLI.exe").is_file():
-    binaries.append((str(vendor / "HandBrakeCLI.exe"), "."))
-for extra in ("COPYING", "COPYING.txt", "LICENSE"):
+for tool in ("HandBrakeCLI.exe", "mkvmerge.exe"):
+    if (vendor / tool).is_file():
+        binaries.append((str(vendor / tool), "."))
+for extra in ("COPYING", "COPYING.txt", "LICENSE", "MKVToolNix-COPYING.txt"):
     if (vendor / extra).is_file():
         datas.append((str(vendor / extra), "."))
 
@@ -45,6 +46,7 @@ a = Analysis(
         "app.jobs",
         "app.main",
         "app.metadata",
+        "app.remux",
         "app.scan",
         "app.webdav",
         "uvicorn.logging",

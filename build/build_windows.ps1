@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Runs on Windows only (PyInstaller cannot cross-compile from Linux).
-  Steps: install build deps, fetch HandBrakeCLI, generate baked defaults,
+  Steps: install build deps, fetch HandBrakeCLI and mkvmerge, generate baked defaults,
   run PyInstaller, run Inno Setup. Output lands in dist\.
 
 .PARAMETER BakePassword
@@ -14,13 +14,16 @@
   password on the target machine instead.
 
 .PARAMETER AllowUnpinned
-  Allow HandBrakeCLI to be downloaded without a pinned SHA-256. Use once, to
+  Allow the bundled programs to be downloaded without a pinned SHA-256. Use once, to
   discover the digest; never for a build you hand to someone.
 
 .PARAMETER HandBrakeArchive
   Path to an already-downloaded HandBrakeCLI-<version>-win-x86_64.zip, for
   machines where the download fails (TLS-inspecting proxy, no internet). The
   pinned checksum is still verified.
+
+.PARAMETER MkvToolNixArchive
+  The same for mkvtoolnix-64-bit-<version>.zip.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File build\build_windows.ps1
@@ -29,7 +32,8 @@
 param(
     [switch]$BakePassword,
     [switch]$AllowUnpinned,
-    [string]$HandBrakeArchive
+    [string]$HandBrakeArchive,
+    [string]$MkvToolNixArchive
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,11 +62,12 @@ Invoke-Step "pip install -r requirements.txt" { python -m pip install -r require
 Invoke-Step "pip install pyinstaller" { python -m pip install pyinstaller==6.22.3 certifi }
 
 # 2. Third-party binaries -----------------------------------------------------
-Write-Host "`n[2/5] Fetching HandBrakeCLI..." -ForegroundColor Cyan
+Write-Host "`n[2/5] Fetching HandBrakeCLI and mkvmerge..." -ForegroundColor Cyan
 $fetchArgs = @("build\fetch_deps.py")
 if ($AllowUnpinned) { $fetchArgs += "--allow-unpinned" }
 if ($HandBrakeArchive) { $fetchArgs += @("--archive", $HandBrakeArchive) }
-Invoke-Step "HandBrakeCLI fetch" { python @fetchArgs }
+if ($MkvToolNixArchive) { $fetchArgs += @("--mkvtoolnix-archive", $MkvToolNixArchive) }
+Invoke-Step "bundled programs fetch" { python @fetchArgs }
 
 # 3. Baked defaults -----------------------------------------------------------
 Write-Host "`n[3/5] Generating baked defaults..." -ForegroundColor Cyan

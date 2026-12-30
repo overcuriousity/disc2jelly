@@ -9,10 +9,17 @@ There is no rip stage: HandBrake reads the DVD directly, so each title is a
 single encode pass straight from the drive. A job carries a list of
 ``TitleTarget`` — one per output file — which makes a movie (one target) and a
 season disc (one target per episode) the same shape.
+
+Encoding takes hours, saving can fail for reasons that have nothing to do with
+it. So a finished encode outlives a failure: it stays in the job's work folder
+with a job.json beside it, and retry() picks up there, also after a restart.
 """
 from __future__ import annotations
 
+import json
+import os
 import queue
+import re
 import shutil
 import threading
 import time
@@ -24,11 +31,16 @@ from typing import Any, Callable
 
 EmitFn = Callable[[dict], None]
 
+STATE_FILE = "job.json"
+ORPHAN_AGE_S = 3600
+ENCODED, REMUXED = "encoded", "remuxed"  # Job.kept: how far the kept file is
+
 
 class Stage(Enum):
     DETECT = "DETECT"
     IDENTIFY = "IDENTIFY"
     ENCODE = "ENCODE"
+    REMUX = "REMUX"
     UPLOAD = "UPLOAD"
     CLEANUP = "CLEANUP"
     DONE = "DONE"
@@ -73,6 +85,10 @@ class Job:
     status: Stage
     created: float
     error: str | None = None
+    next_index: int = 0         # targets before this one are saved
+    kept: str = ""              # state of the finished file waiting for saving
+    work_dir: Path | None = None
+    retried: bool = False
     cancel_event: threading.Event = field(
         default_factory=threading.Event, repr=False, compare=False
     )
@@ -94,6 +110,8 @@ class Job:
             "status": self.status.value,
             "created": self.created,
             "error": self.error,
+            "next_index": self.next_index,
+            "kept": self.kept,
         }
 
 
@@ -106,13 +124,19 @@ class StageFuncs:
       encode(source: str, title_index: int, dst: Path, profile: str,
              quality: int, emit, cancel) -> Path
       send(local: Path, rel_dest: str, emit, cancel, job_id: str) -> None
+      remux(path: Path, emit, cancel) -> Path: rewrites the file in place
       check() -> None: raises when the destination is unusable, so that shows
              up before hours of encoding rather than after
+      disc_label(drive: str) -> str | None: label of the disc in the drive,
+             "" for an empty drive, None when that is unknown
     """
 
     encode: Callable[[str, int, Path, str, int, EmitFn, threading.Event], Path]
     send: Callable[[Path, str, EmitFn, threading.Event, str], None]
     check: Callable[[], None] = lambda: None
+    remux: Callable[[Path, EmitFn, threading.Event], Path] = (
+        lambda path, emit, cancel: path)
+    disc_label: Callable[[str], str | None] = lambda drive: None
 
 
 def _resolve_handbrake(cfg: Any) -> str:
@@ -132,9 +156,10 @@ def _resolve_handbrake(cfg: Any) -> str:
 
 def _default_stages(cfg: Any) -> StageFuncs:
     """Build the real pipeline stages from the current config (lazy imports)."""
-    from . import destination, handbrake  # lazy by design
+    from . import config, destination, drives, handbrake, remux  # lazy by design
 
     hb_path = _resolve_handbrake(cfg)
+    mkvmerge = config.resolve_mkvmerge(cfg)
     target = destination.for_config(cfg)
 
     def encode(source: str, title_index: int, dst: Path, profile: str,
@@ -146,7 +171,22 @@ def _default_stages(cfg: Any) -> StageFuncs:
              cancel: threading.Event, job_id: str) -> None:
         target.send(local, rel_dest, emit, cancel, job_id)
 
-    return StageFuncs(encode=encode, send=send, check=target.check)
+    def remux_file(path: Path, emit: EmitFn, cancel: threading.Event) -> Path:
+        return remux.remux(mkvmerge or "mkvmerge", path, emit, cancel)
+
+    def check() -> None:
+        if not mkvmerge:
+            raise remux.RemuxError(remux.hint())
+        target.check()
+
+    def disc_label(drive: str) -> str | None:
+        for found in drives.list_drives():
+            if found.device == drive:
+                return found.label if found.has_disc else ""
+        return None
+
+    return StageFuncs(encode=encode, send=send, check=check, remux=remux_file,
+                      disc_label=disc_label)
 
 
 def _work_root(cfg: Any) -> Path:
@@ -246,7 +286,11 @@ class JobManager:
         job.cancel_event.set()
         if job.status in (Stage.DETECT, Stage.IDENTIFY):
             # Still queued (worker has not picked it up) → cancel immediately.
-            self._finish(job, Stage.CANCELLED, "Cancelled before start")
+            # A queued retry goes back to waiting; its file is not thrown away.
+            if job.kept:
+                self._finish(job, Stage.ERROR, "Not saved yet")
+            else:
+                self._finish(job, Stage.CANCELLED, "Cancelled before start")
         else:
             self.publish({
                 "job_id": job.id,
@@ -255,6 +299,33 @@ class JobManager:
                 "percent": None,
                 "detail": "Cancelling…",
             })
+        return True
+
+    def retry(self, job_id: str) -> bool:
+        """Queue a failed job again; it continues where it failed."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status is not Stage.ERROR:
+                return False
+            job.status = Stage.DETECT
+            job.error = None
+            job.retried = True
+            job.cancel_event = threading.Event()
+        self.publish({"job_id": job.id, "stage": "APP", "status": "running",
+                      "percent": None, "detail": f"Queued again: {job.display_title}"})
+        self._pending.put(job.id)
+        return True
+
+    def discard(self, job_id: str) -> bool:
+        """Delete the finished file a failed job kept."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status is not Stage.ERROR or not job.kept:
+                return False
+            job.status = Stage.CANCELLED  # from here on retry() refuses
+        self._drop_kept(job)
+        job.error = None
+        self._finish(job, Stage.CANCELLED, "Unsaved file deleted")
         return True
 
     def subscribe(self) -> queue.Queue:
@@ -288,7 +359,8 @@ class JobManager:
             return list(self._last_events.values())
 
     def start(self) -> None:
-        """Start the worker thread (idempotent)."""
+        """Restore unsaved jobs and start the worker thread (idempotent)."""
+        self._restore()
         with self._lock:
             if self._worker is not None and self._worker.is_alive():
                 return
@@ -296,6 +368,77 @@ class JobManager:
                 target=self._worker_loop, name="disc2jelly-worker", daemon=True
             )
             self._worker.start()
+
+    # ------------------------------------------------------- unsaved files
+
+    def _save_state(self, job: Job) -> None:
+        """Best effort: without it a retry still works until the app closes."""
+        assert job.work_dir is not None
+        path = job.work_dir / STATE_FILE
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(job.serialize()), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    def _restore(self) -> None:
+        """Bring back jobs whose finished file was never saved."""
+        try:
+            root = _work_root(self._cfg_getter())
+            self._remove_orphans(root)
+            states = sorted(root.glob("*/" + STATE_FILE))
+        except Exception:
+            return
+        for path in states:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                job = Job(
+                    id=data["id"], disc_name=data["disc_name"], drive=data["drive"],
+                    targets=[TitleTarget(int(t["title_index"]), str(t["relpath"]))
+                             for t in data["targets"]],
+                    tmdb_id=data["tmdb_id"], display_title=data["display_title"],
+                    year=data["year"], profile=data["profile"], status=Stage.ERROR,
+                    created=float(data["created"]), next_index=int(data["next_index"]),
+                    kept=data["kept"], work_dir=path.parent,
+                    error=data["error"] or "Disc2Jelly was closed before this was saved",
+                )
+                kept_file = path.parent / Path(job.targets[job.next_index].relpath).name
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                continue
+            # The folder must be one of ours: it gets deleted later.
+            if (job.id != path.parent.name or job.kept not in (ENCODED, REMUXED)
+                    or not kept_file.is_file()):
+                continue
+            with self._lock:
+                if job.id in self._jobs:
+                    continue
+                self._jobs[job.id] = job
+                self._order.append(job.id)
+            self._finish(job, Stage.ERROR, job.error or "")
+
+    @staticmethod
+    def _remove_orphans(root: Path) -> None:
+        """Delete half-written encodes left behind when the app was killed.
+
+        temp_dir can be any folder, so only what is certainly ours goes: a job
+        id as the name, nothing but .mkv files inside, and none written to
+        lately, in case another instance is encoding right now.
+        """
+        for folder in root.iterdir():
+            if not re.fullmatch(r"[0-9a-f]{32}", folder.name) or not folder.is_dir():
+                continue
+            files = list(folder.iterdir())
+            if any(f.suffix != ".mkv" or not f.is_file() for f in files):
+                continue
+            newest = max(p.stat().st_mtime for p in (folder, *files))
+            if time.time() - newest > ORPHAN_AGE_S:
+                shutil.rmtree(folder, ignore_errors=True)
+
+    def _drop_kept(self, job: Job) -> None:
+        job.kept = ""
+        if job.work_dir is not None:
+            self._cleanup(job.work_dir)
 
     # -------------------------------------------------------------- worker
 
@@ -358,55 +501,86 @@ class JobManager:
     def _run_pipeline(self, job: Job) -> None:
         cfg = self._cfg_getter()  # re-read per job: settings edits apply to new jobs
         stages = self._stages or _default_stages(cfg)
-        work_dir = _work_root(cfg) / job.id
-        work_dir.mkdir(parents=True, exist_ok=True)
-        quality = (getattr(cfg, "hevc_quality", 22) if job.profile == "hevc"
-                   else getattr(cfg, "h264_quality", 20))
-
-        self._check_cancel(job)
-        n = len(job.targets)
-
+        if job.work_dir is None:
+            job.work_dir = _work_root(cfg) / job.id
+        job.work_dir.mkdir(parents=True, exist_ok=True)
         try:
+            self._check_cancel(job)
             stages.check()
-            # Encode and send one title at a time: a season disc never stacks
-            # several finished files on the temp drive at once.
-            for i, target in enumerate(job.targets, start=1):
-                rel_dest = Path(target.relpath)
+            # One title at a time: a season disc never stacks several finished
+            # files on the temp drive at once.
+            while job.next_index < len(job.targets):
+                self._run_target(job, stages, cfg)
+                job.next_index += 1
 
-                # ---- ENCODE (straight off the disc, no rip stage) ----
-                dst = work_dir / rel_dest.name
-                self._set_running(job, Stage.ENCODE,
-                                  f"Ripping and shrinking file {i} of {n}")
-                enc_emit = self._emit_for(job, Stage.ENCODE)
-                out = Path(stages.encode(job.drive, target.title_index, dst,
-                                         job.profile, quality, enc_emit,
-                                         job.cancel_event))
-                self._check_cancel(job)
-                enc_emit({"status": "done", "percent": 100.0,
-                          "detail": f"File {i} of {n} complete"})
-
-                # ---- SEND ----
-                self._set_running(job, Stage.UPLOAD, f"Saving {i} of {n}")
-                up_emit = self._emit_for(job, Stage.UPLOAD)
-                stages.send(out, rel_dest.as_posix(), up_emit,
-                            job.cancel_event, job.id)
-                self._check_cancel(job)
-                up_emit({"status": "done", "percent": 100.0,
-                         "detail": f"Saved {i} of {n}"})
-                out.unlink(missing_ok=True)
-
-            # ---- CLEANUP ----
             self._set_running(job, Stage.CLEANUP, "Cleaning up temporary files",
                               percent=None)
-            self._cleanup(work_dir)
+            self._cleanup(job.work_dir)
             self._finish(job, Stage.DONE,
                          f"Done — {job.display_title} is on the server")
-        except BaseException:
-            try:
-                self._cleanup(work_dir)
-            except Exception:
-                pass
+        except BaseException as exc:
+            if job.kept and not job.cancel_event.is_set():
+                job.error = str(exc) or exc.__class__.__name__
+                self._save_state(job)
+            else:
+                try:
+                    self._drop_kept(job)
+                except Exception:
+                    pass
             raise
+
+    def _run_target(self, job: Job, stages: StageFuncs, cfg: Any) -> None:
+        """Encode, remux and send targets[next_index], skipping what is done."""
+        assert job.work_dir is not None
+        target = job.targets[job.next_index]
+        i, n = job.next_index + 1, len(job.targets)
+        out = job.work_dir / Path(target.relpath).name
+
+        if job.kept and not out.is_file():
+            job.kept = ""
+            raise FileNotFoundError(f"The finished file is gone from {job.work_dir}")
+
+        if not job.kept:
+            if job.retried:
+                self._check_disc(job, stages)
+            # Straight off the disc, there is no rip stage.
+            self._set_running(job, Stage.ENCODE, f"Ripping and shrinking file {i} of {n}")
+            emit = self._emit_for(job, Stage.ENCODE)
+            quality = (getattr(cfg, "hevc_quality", 22) if job.profile == "hevc"
+                       else getattr(cfg, "h264_quality", 20))
+            stages.encode(job.drive, target.title_index, out, job.profile, quality,
+                          emit, job.cancel_event)
+            self._check_cancel(job)
+            job.kept = ENCODED
+            self._save_state(job)
+            emit({"status": "done", "percent": 100.0, "detail": f"File {i} of {n} complete"})
+
+        if job.kept == ENCODED:
+            self._set_running(job, Stage.REMUX, f"Preparing file {i} of {n} for Jellyfin")
+            emit = self._emit_for(job, Stage.REMUX)
+            stages.remux(out, emit, job.cancel_event)
+            self._check_cancel(job)
+            job.kept = REMUXED
+            self._save_state(job)
+            emit({"status": "done", "percent": 100.0, "detail": f"File {i} of {n} prepared"})
+
+        self._set_running(job, Stage.UPLOAD, f"Saving {i} of {n}")
+        emit = self._emit_for(job, Stage.UPLOAD)
+        stages.send(out, target.relpath, emit, job.cancel_event, job.id)
+        # Saved: from here on there is nothing left to keep.
+        job.kept = ""
+        (job.work_dir / STATE_FILE).unlink(missing_ok=True)
+        out.unlink(missing_ok=True)
+        self._check_cancel(job)
+        emit({"status": "done", "percent": 100.0, "detail": f"Saved {i} of {n}"})
+
+    @staticmethod
+    def _check_disc(job: Job, stages: StageFuncs) -> None:
+        """A retry can come days later, with another disc in the drive."""
+        label = stages.disc_label(job.drive)
+        if label is None or not job.disc_name or label == job.disc_name:
+            return
+        raise RuntimeError(f"Insert the disc {job.disc_name} again, then try again")
 
     @staticmethod
     def _cleanup(work_dir: Path) -> None:

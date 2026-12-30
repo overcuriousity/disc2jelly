@@ -63,7 +63,7 @@ def test_entry_script_is_the_launcher_not_the_package_module():
 def test_lazily_imported_app_modules_are_hidden_imports():
     for module in ("app.config", "app.jobs", "app.metadata", "app.webdav",
                    "app.destination", "app.drives", "app.dvdcss",
-                   "app.handbrake", "app.scan"):
+                   "app.handbrake", "app.remux", "app.scan"):
         assert f'"{module}"' in SPEC, f"{module} missing from hiddenimports"
 
 

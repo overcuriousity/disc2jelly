@@ -85,7 +85,7 @@ jobs:
         run: |
           dnf -y install "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
           dnf -y install rpmfusion-free-release-tainted
-          dnf -y install python3 HandBrake libdvdcss
+          dnf -y install python3 HandBrake libdvdcss mkvtoolnix
           python3 --version
           HandBrakeCLI --version 2>/dev/null
       - name: Launch and rip

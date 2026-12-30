@@ -2,7 +2,7 @@
 
 **One-click DVD → Jellyfin ingest app, films and TV series.** Local Python app (FastAPI + vanilla-JS web UI), runs on Windows 10/11 and Linux. Detects an inserted disc, has HandBrake read and encode it in a single pass (HEVC default), names output per the Jellyfin movie/show spec via TMDb (manual fallback), writes to a local folder or WebDAV, cleans up temp files. Wife-proof UI with accurate per-stage progress bars.
 
-On Windows it ships as one Inno Setup installer that bundles Python and HandBrakeCLI. libdvdcss is the sole exception — it has no official binary distribution, so the user supplies it and the app explains how.
+On Windows it ships as one Inno Setup installer that bundles Python, HandBrakeCLI and mkvmerge. libdvdcss is the sole exception — it has no official binary distribution, so the user supplies it and the app explains how.
 
 ## Non-goals
 - **No Blu-ray.** AACS is an actively maintained revocation scheme plus the BD+ VM; no FOSS path works reliably and every working tool is proprietary and paid. DVD's CSS is cryptographically broken, so libdvdcss handles it with no key database. Supporting Blu-ray would reintroduce exactly the dependency this design exists to remove.
@@ -13,7 +13,7 @@ On Windows it ships as one Inno Setup installer that bundles Python and HandBrak
 ## Tech stack
 - Python ≥ 3.11. Dependencies (pinned in requirements.txt): `fastapi`, `uvicorn`, `requests`, `pytest` (dev). **No other deps.** Stdlib for everything else (subprocess, threading, queue, json, re, pathlib, urllib).
 - Frontend: single `static/index.html` + `static/app.js` + `static/style.css`. Vanilla JS, EventSource for SSE. No build step, no CDN.
-- External binaries: `HandBrakeCLI` (≥ 1.6) only — bundled by the Windows installer, distro package on Linux. Located via `config.handbrake_candidates()`, bundled copy first.
+- External binaries: `HandBrakeCLI` (≥ 1.6) and `mkvmerge` — bundled by the Windows installer, distro packages on Linux. Located via `config.handbrake_candidates()` / `mkvmerge_candidates()`, bundled copy first. Without either, no job starts.
 - `libdvdcss` for CSS decryption: user-supplied DLL beside HandBrakeCLI (Windows) or a distro package (Linux). Detected, never installed — there is no official binary release, and not redistributing it also keeps distribution (legally distinct from use) off the table.
 - Build tooling (Windows only): PyInstaller (onedir) + Inno Setup 6.
 
@@ -28,6 +28,7 @@ disc2jelly/
 │   ├── drives.py      # optical drive detection (OS-level, no binary)
 │   ├── scan.py        # title enumeration via HandBrake --scan --json
 │   ├── handbrake.py   # HandBrakeCLI wrapper + parser
+│   ├── remux.py       # mkvmerge pass over HandBrake's output
 │   ├── dvdcss.py      # libdvdcss detection + setup guidance
 │   ├── metadata.py    # TMDb movie + TV client, Jellyfin naming
 │   ├── destination.py # local folder / WebDAV output targets
@@ -48,7 +49,7 @@ disc2jelly/
 build/
 ├── gen_baked.py       # writes app/_baked.py from build_config.toml
 ├── gen_wizard_defaults.py  # writes wizard_defaults.isi (generated, gitignored)
-├── fetch_deps.py      # downloads + checksum-pins HandBrakeCLI
+├── fetch_deps.py      # downloads + checksum-pins HandBrakeCLI and mkvmerge
 ├── disc2jelly.spec    # PyInstaller onedir
 ├── disc2jelly.iss     # Inno Setup wizard (collects destination config)
 └── build_windows.ps1  # orchestrates the five build steps
@@ -56,8 +57,8 @@ build/
 
 ## Pipeline & job model
 
-Stages (enum `Stage`): `DETECT → IDENTIFY → ENCODE → UPLOAD → CLEANUP → DONE` (+ `ERROR`, `CANCELLED`).
-`IDENTIFY` = TMDb match confirmed by user in UI before job starts; the job is only created after confirmation, so the running pipeline is ENCODE→UPLOAD→CLEANUP.
+Stages (enum `Stage`): `DETECT → IDENTIFY → ENCODE → REMUX → UPLOAD → CLEANUP → DONE` (+ `ERROR`, `CANCELLED`).
+`IDENTIFY` = TMDb match confirmed by user in UI before job starts; the job is only created after confirmation, so the running pipeline is ENCODE→REMUX→UPLOAD→CLEANUP.
 
 **There is no RIP stage.** HandBrake reads the disc device directly, so decrypt+rip+encode is one pass. This removes the ~50 GB intermediate scratch requirement and the `keep_mkv` option. Trade-off: a read failure mid-encode loses the job, with no raw intermediate to retry from.
 
@@ -65,7 +66,9 @@ Job (in-memory, dataclass `Job` in jobs.py):
 ```
 id: str (uuid4 hex), disc_name: str, drive: str, targets: list[TitleTarget],
 tmdb_id: int|None, display_title: str, year: int|None, profile: str ("hevc"|"h264"),
-status: Stage, created: float, error: str|None
+status: Stage, created: float, error: str|None,
+next_index: int                  # targets before it are saved
+kept: str ("" | "encoded" | "remuxed")   # the finished file waiting to be saved
 
 TitleTarget: title_index: int, relpath: str   # posix, relative to the destination root
 ```
@@ -80,7 +83,7 @@ All modules report progress only via callback `emit(event: dict)`. Event dict:
 ```json
 {
   "job_id": "abc123",
-  "stage": "RIP",               // Stage enum value; "APP" for app-level msgs
+  "stage": "ENCODE",            // Stage enum value; "APP" for app-level msgs
   "status": "running",          // running|done|error|cancelled
   "percent": 42.5,              // float 0..100 or null if indeterminate
   "detail": "Saving title 1",   // human-readable short text
@@ -112,6 +115,7 @@ class Config:
     hevc_quality: int = 18        # RF/CRF, tuned for DVD (SD) sources
     h264_quality: int = 16
     handbrake_path: str = ""      # empty = auto-detect
+    mkvmerge_path: str = ""       # empty = auto-detect
     min_title_seconds: int = 600  # filter junk titles
 
 def load() -> Config
@@ -122,6 +126,8 @@ def bundled_dirs() -> list[Path]   # every place to LOOK: exe dir first, then sy
 def find_binary(name: str, configured: str, os_candidates: list[str]) -> str|None
 def handbrake_candidates() -> list[str]   # bundled copies first
 def resolve_binaries(cfg: Config) -> str|None   # HandBrakeCLI path, or None
+def mkvmerge_candidates() -> list[str]
+def resolve_mkvmerge(cfg: Config) -> str|None
 ```
 `find_binary`: if configured path exists → it; else probe candidate absolute paths; else `shutil.which`; else None. Candidates come **before** PATH deliberately — the installer ships a known-good HandBrake, and letting PATH win would hand an arbitrary system copy the job.
 
@@ -145,7 +151,7 @@ class Title: index: int; name: str; duration_s: int; chapters: int
 def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Title]
 def main_feature(titles: list[Title]) -> Title|None
 ```
-Runs `HandBrakeCLI -i <device> --title 0 --scan --json` and decodes the `JSON Title Set:` block out of the surrounding libhb log. Title indices are **1-based**; there is no per-title byte size, so `size_bytes` is always None. Every call has a timeout and returns [] on failure. On Windows without `libdvdcss-2.dll`, scan and encode both read `X:\VIDEO_TS` instead of `X:\`: only libdvdcss can open the bare drive.
+Runs `HandBrakeCLI -i <device> --title 0 --scan --json` and decodes the `JSON Title Set:` block out of the surrounding libhb log. Title indices are **1-based**; there is no per-title byte size, so `size_bytes` is always None. Every call has a timeout. A disc without usable titles returns []; HandBrake not starting or not finishing raises `ScanError`. On Windows without `libdvdcss-2.dll`, scan and encode both read `X:\VIDEO_TS` instead of `X:\`: only libdvdcss can open the bare drive.
 
 Titles with identical `(duration_s, chapters)` are **flagged via `duplicate_of`, not dropped** — DVDs routinely expose the main feature more than once, but on a season disc two genuine episodes could collide and losing an episode is worse than showing a greyed-out row. `main_feature` ignores flagged duplicates.
 
@@ -181,6 +187,13 @@ def encode(handbrake_path: str, src: Path, dst: Path, profile: str,
 - Scan phase lines (`Scanning title ...`) → emit stage "ENCODE", percent null, detail "Analyzing source".
 - Pure parser `parse_progress(line: str) -> dict|None` exposed for tests.
 - Raises `EncodeError` on non-zero exit/cancel; success confirmed by exit 0 AND dst file existing.
+
+### Remux (`remux.py`)
+```python
+def remux(mkvmerge_path: str, path: Path, emit, cancel) -> Path   # replaces path in place
+def hint() -> str                                                 # how to get mkvmerge
+```
+libavformat, HandBrake's muxer, can write a seek index that is present but wrong; Jellyfin then hangs when jumping to a late point (issue #2). `mkvmerge` copies the streams into a fresh container. Exit code 1 means warnings only, the file is good. A failure raises and leaves the encode untouched; a file that was not remuxed is never sent.
 
 ### Metadata (`metadata.py`)
 ```python
@@ -222,18 +235,22 @@ class WebDAVClient:
 ```python
 class JobManager:
     def __init__(self, cfg_getter: Callable[[], Config]): ...
-    def create_job(self, drive: str, title_indices: list[int], tmdb_id, movie_title, year, profile) -> Job
+    def create_job(self, drive, targets: list[TitleTarget], tmdb_id, display_title, year, profile, disc_name="") -> Job
     def list_jobs(self) -> list[dict]         # serialized jobs w/ last event
     def cancel(self, job_id: str) -> bool
+    def retry(self, job_id: str) -> bool      # ERROR only; continues where it failed
+    def discard(self, job_id: str) -> bool    # deletes the kept file
     def subscribe(self) -> queue.Queue        # event bus for SSE
-    def start(self) -> None                   # starts worker thread
+    def start(self) -> None                   # restores unsaved jobs, starts worker thread
 ```
-Pipeline per job (worker thread, sequential): RIP each selected title → ENCODE to `<Title> (<Year>).mkv` in temp → UPLOAD to `webdav_url + jellyfin_movie_relpath(...)` → CLEANUP (delete temp unless keep_mkv). Any exception → status ERROR w/ message; continue queue. Cancel sets threading.Event checked by wrappers.
+Pipeline per job (worker thread, sequential), one target at a time: ENCODE into `<work root>/<job id>/` → REMUX → UPLOAD → delete the local file; CLEANUP removes the folder. Any exception → status ERROR w/ message; continue queue. Cancel sets threading.Event checked by wrappers and deletes the file.
+
+**A finished encode outlives a failure.** Once ENCODE is done, `job.json` is written beside the file, and a failure in REMUX or UPLOAD leaves both in place. `retry()` resumes from there and then does the remaining targets; `start()` restores such jobs after a restart. Before a retry encodes anything it compares the disc label, since another disc may be in the drive by then. `start()` also deletes half-written encodes of a killed app, but only folders named like a job id that hold nothing but `.mkv` files untouched for an hour. A second start opens the running app instead of starting a second manager.
 
 ### HTTP API (`main.py`)
 ```
 GET  /                       → static/index.html
-GET  /api/health             → {ok, binaries:{handbrake}, destination_ok, dvdcss_ok,
+GET  /api/health             → {ok, binaries:{handbrake, mkvmerge}, mkvmerge_hint, destination_ok, dvdcss_ok,
                                 dvdcss_hint, tmdb_key_set, config_ok}
 GET  /api/drives             → list[Drive] (rescans every call)
 GET  /api/titles?device=...  → list[Title]  (503 if HandBrakeCLI missing, 409 while a job encodes from it)
@@ -246,6 +263,8 @@ POST /api/jobs               → body {drive, kind, tmdb_id?, title, year?, prof
                                 episodes:[{title_index, season, episode, name}]  # kind=series
                               } → Job. Relpaths are built server-side.
 POST /api/jobs/{id}/cancel   → {ok}
+POST /api/jobs/{id}/retry    → {ok}
+POST /api/jobs/{id}/discard  → {ok}
 GET  /api/events             → SSE stream (text/event-stream, replay of last events on connect)
 GET  /api/config             → Config as JSON (password masked)
 PUT  /api/config             → save; returns {ok, errors}
@@ -257,7 +276,7 @@ Run: `python -m app.main` starts uvicorn on 127.0.0.1:8642 and opens browser.
 Sections top→bottom:
 1. **Status bar**: app health dots (libdvdcss ✓/✗, HandBrake ✓/✗, Destination ✓/✗, TMDb ✓/✗) + gear icon opening Settings modal. A red libdvdcss dot also shows a banner with `dvdcss_hint`, naming the folder the DLL belongs in.
 2. **Disc panel**: "Rescan" button; when disc found: disc label, a **film / TV episodes** toggle preselected from `/api/disc/hint`, then either the film title dropdown + extras, or the series episode table (one row per title: tick box, episode number, TMDb episode name; "Number them" fills sequentially from a starting number). TMDb suggestion card ("We think this is: **Title (Year)** — [Use] / [Search other]" with manual search box + fully manual title/year fields as fallback), profile select (HEVC default), big **"RIP & UPLOAD"** button.
-3. **Queue panel**: per job a card with movie name and 3 stacked progress bars (Rip / Encode / Upload) with % and fps/ETA on encode, status badge, cancel button, error text if failed.
+3. **Queue panel**: per job a card with movie name and 3 stacked progress bars (Rip & shrink / Prepare / Save) with % and fps/ETA on encode, status badge, cancel button. If failed: error text, "Try again" (or "Try saving again" plus "Delete the unsaved file" when the encode was kept).
 4. **Log pane** (collapsible): last 200 raw log lines.
 Design: warm, low-saturation (cream background #faf7f2, dark slate text, muted teal accent #3f7f77, soft red for errors), generous whitespace, system font stack, big click targets (≥44px), no jargon (labels: "Disc", "Movie", "Save to server", not "transcode/HEVC" — advanced settings behind a "Advanced" details element).
 

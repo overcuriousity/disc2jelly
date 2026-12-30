@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Download the third-party binaries the Windows installer bundles.
 
-Currently just HandBrakeCLI: GPLv2, redistributable, and invoked as a separate
-process so there is no linking concern with Disc2Jelly's own GPL-3.0. Its
-COPYING file is shipped alongside.
+HandBrakeCLI and mkvmerge (MKVToolNix): GPLv2, redistributable, and invoked as
+separate processes so there is no linking concern with Disc2Jelly's own GPL-3.0.
+Their licence texts are shipped alongside.
 
 libdvdcss is deliberately NOT fetched here, and cannot be: VideoLAN publishes
 it as source only. The user installs it themselves; the app detects it and
@@ -14,7 +14,7 @@ new release, bump VERSION and run:
 
     python build/fetch_deps.py --print-hashes
 
-then paste the printed digest into HANDBRAKE_SHA256 below.
+then paste the printed digests into the *_SHA256 constants below.
 """
 
 from __future__ import annotations
@@ -39,6 +39,14 @@ HANDBRAKE_URL = (
 )
 # Re-pin after a version bump: python build/fetch_deps.py --print-hashes
 HANDBRAKE_SHA256 = "1b2e6b7dbd78e434d681a5171f779358ea0b4b73392fc182804c146bd37af4b7"
+
+MKVTOOLNIX_VERSION = "99.0"
+MKVTOOLNIX_URL = (
+    f"https://mkvtoolnix.download/windows/releases/{MKVTOOLNIX_VERSION}/"
+    f"mkvtoolnix-64-bit-{MKVTOOLNIX_VERSION}.zip"
+)
+# Upstream publishes sha256sums.txt next to the archive.
+MKVTOOLNIX_SHA256 = "9929554403e1ed920baa708a0f77967816f5f1c02de0b44ae320d6f8c367e876"
 
 # GPLv2 licence texts inside the archive. HandBrakeCLI is redistributed by the
 # installer, so these have to travel with it. disc2jelly.spec collects them
@@ -81,8 +89,9 @@ def fetch(url: str) -> bytes:
                 f"TLS-inspecting proxy or antivirus is rewriting the "
                 f"connection — export SSL_CERT_FILE pointing at its root "
                 f"certificate, or download the archive in a browser and pass "
-                f"it to this script with --archive <path> (the pinned "
-                f"checksum is still enforced)."
+                f"it to this script with --archive or "
+                f"--mkvtoolnix-archive <path> (the pinned checksum is still "
+                f"enforced)."
             ) from exc
         raise SystemExit(f"download failed for {url}: {reason}") from exc
 
@@ -133,6 +142,24 @@ def install_handbrake(payload: bytes, dest: Path) -> None:
             )
 
 
+def install_mkvmerge(payload: bytes, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(BytesIO(payload)) as zf:
+        by_name = {n.lower().rsplit("/", 1)[-1]: n for n in zf.namelist()}
+        if "mkvmerge.exe" not in by_name:
+            raise SystemExit("mkvmerge.exe not found in the downloaded archive")
+        licence = by_name.get("copying.txt") or by_name.get("copying")
+        if licence is None:
+            raise SystemExit(
+                "no licence file found in the MKVToolNix archive; refusing to "
+                "redistribute a GPLv2 binary without one"
+            )
+        for member, filename in ((by_name["mkvmerge.exe"], "mkvmerge.exe"),
+                                 (licence, "MKVToolNix-COPYING.txt")):
+            (dest / filename).write_bytes(zf.read(member))
+            print(f"installed {dest / filename}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vendor-dir", type=Path, default=VENDOR_DIR)
@@ -143,22 +170,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive", type=Path,
                         help="use this already-downloaded HandBrakeCLI zip "
                              "instead of downloading (still checksum-verified)")
+    parser.add_argument("--mkvtoolnix-archive", type=Path,
+                        help="the same for the MKVToolNix zip")
     args = parser.parse_args(argv)
 
-    if args.archive:
-        if not args.archive.is_file():
-            raise SystemExit(f"archive not found: {args.archive}")
-        print(f"using local archive {args.archive}")
-        payload = args.archive.read_bytes()
-    else:
-        payload = fetch(HANDBRAKE_URL)
-
-    if args.print_hashes:
-        print(f"\nHANDBRAKE_SHA256 = \"{hashlib.sha256(payload).hexdigest()}\"")
-        return 0
-
-    verify(payload, HANDBRAKE_SHA256, "HandBrakeCLI archive", args.allow_unpinned)
-    install_handbrake(payload, args.vendor_dir)
+    deps = [
+        ("HandBrakeCLI", "HANDBRAKE_SHA256", HANDBRAKE_SHA256, HANDBRAKE_URL,
+         args.archive, install_handbrake),
+        ("MKVToolNix", "MKVTOOLNIX_SHA256", MKVTOOLNIX_SHA256, MKVTOOLNIX_URL,
+         args.mkvtoolnix_archive, install_mkvmerge),
+    ]
+    for what, constant, expected, url, archive, install in deps:
+        if archive:
+            if not archive.is_file():
+                raise SystemExit(f"archive not found: {archive}")
+            print(f"using local archive {archive}")
+            payload = archive.read_bytes()
+        else:
+            payload = fetch(url)
+        if args.print_hashes:
+            print(f"\n{constant} = \"{hashlib.sha256(payload).hexdigest()}\"")
+            continue
+        verify(payload, expected, f"{what} archive", args.allow_unpinned)
+        install(payload, args.vendor_dir)
     return 0
 
 

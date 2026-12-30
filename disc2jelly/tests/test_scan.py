@@ -162,20 +162,22 @@ def test_main_feature_ignores_duplicates() -> None:
 # --- failure modes ----------------------------------------------------------
 
 
-def test_missing_binary_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_binary_is_not_an_empty_disc(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
         raise OSError("no such binary")
 
     monkeypatch.setattr(scan.subprocess, "run", boom)
-    assert scan.scan_titles("/missing/HandBrakeCLI", "/dev/sr0", 600) == []
+    with pytest.raises(scan.ScanError, match="no such binary"):
+        scan.scan_titles("/missing/HandBrakeCLI", "/dev/sr0", 600)
 
 
-def test_timeout_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_timeout_is_not_an_empty_disc(monkeypatch: pytest.MonkeyPatch) -> None:
     def slow(*a, **k):  # noqa: ANN002, ANN003, ANN202
         raise subprocess.TimeoutExpired(cmd="HandBrakeCLI", timeout=120)
 
     monkeypatch.setattr(scan.subprocess, "run", slow)
-    assert scan.scan_titles("HandBrakeCLI", "/dev/sr0", 600) == []
+    with pytest.raises(scan.ScanError, match="did not finish"):
+        scan.scan_titles("HandBrakeCLI", "/dev/sr0", 600)
 
 
 def test_output_without_json_marker_returns_empty(
