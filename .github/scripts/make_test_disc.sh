@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a tiny unencrypted DVD-Video image for the end-to-end CI jobs.
 # Two titles of interlaced PAL video, each with 5.1 AC-3, LPCM and a VobSub
-# track. Needs ffmpeg, dvdauthor and genisoimage.
+# track, and black bars at the sides. Needs ffmpeg, dvdauthor and genisoimage.
 #
 #   make_test_disc.sh <output.iso>
 set -euo pipefail
@@ -22,8 +22,8 @@ cat > sub.xml <<'X'
 X
 
 title() { # <file> <seconds>
-    ffmpeg -v error -f lavfi -i "testsrc2=s=720x576:r=50" -f lavfi -i "sine=r=48000" -t "$2" \
-        -filter_complex "[0:v]tinterlace=interleave_top,fieldorder=tff[v];[1:a]asplit[a][b];[a]pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0[s]" \
+    ffmpeg -v error -f lavfi -i "testsrc2=s=608x576:r=50" -f lavfi -i "sine=r=48000" -t "$2" \
+        -filter_complex "[0:v]pad=720:576:56:0,tinterlace=interleave_top,fieldorder=tff[v];[1:a]asplit[a][b];[a]pan=5.1|FL=c0|FR=c0|FC=c0|LFE=c0|BL=c0|BR=c0[s]" \
         -map "[v]" -map "[s]" -map "[b]" \
         -c:v mpeg2video -flags +ildct+ilme -g 15 -b:v 2500k -maxrate 8000k -bufsize 1835k -aspect 16:9 \
         -c:a:0 ac3 -b:a:0 448k -c:a:1 pcm_dvd -ac:a:1 2 \

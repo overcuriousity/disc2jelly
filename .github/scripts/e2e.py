@@ -97,6 +97,10 @@ def main() -> None:
     expect(sorted(p.name for p in season.iterdir()) == names,
            "the episodes, and nothing else, are in the library")
     head = (season / names[0]).read_bytes()[:65536]
+    # Matroska PixelWidth and PixelHeight, two bytes each
+    expect(b"\xb0\x82" + (720).to_bytes(2, "big") in head
+           and b"\xba\x82" + (576).to_bytes(2, "big") in head,
+           "the picture is complete, black bars included")
     for codec, what in ((b"V_MPEGH/ISO/HEVC", "video is HEVC"),
                         (b"A_AC3", "AC-3 audio is passed through"),
                         (b"A_FLAC", "LPCM audio becomes FLAC"),

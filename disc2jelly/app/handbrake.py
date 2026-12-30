@@ -166,6 +166,11 @@ def encode(
         # detected as combed are filtered.
         "--comb-detect",
         "--decomb",
+        # Never crop. Fedora's HandBrake 1.12.0 cuts to the right size but from
+        # the top left corner: the bar stays and picture is lost on the other
+        # side. Uncropped, black bars stay in the file as on the disc.
+        "--crop",
+        "0:0:0:0",
     ]
     try:
         proc = subprocess.Popen(
