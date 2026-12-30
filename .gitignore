@@ -13,3 +13,4 @@ build/wizard_defaults.isi
 disc2jelly/vendor/
 build/pyi/
 dist/
+*.iso

@@ -22,12 +22,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python-version: ["3.11", "3.13"]
+        python-version: ["3.11", "3.15"]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -46,14 +46,50 @@ jobs:
   js:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "24"
 
-      # `node --test tests/` resolves the directory as a module on Node 22 and
-      # fails; name the files.
       - name: Run the DOM-less UI logic tests
         working-directory: disc2jelly
-        run: node --test tests/js_badge_logic.test.mjs tests/js_settings_numbers.test.mjs
+        run: node --test tests/*.test.mjs
+
+  test-disc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build a small unencrypted DVD image
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg dvdauthor genisoimage
+          .github/scripts/make_test_disc.sh test.iso
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-disc
+          path: test.iso
+          retention-days: 1
+
+  fedora:
+    # The packages the README names, the launcher, and a rip of the test disc.
+    needs: test-disc
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-disc
+      - name: Install what the README says
+        run: |
+          dnf -y install "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+          dnf -y install rpmfusion-free-release-tainted
+          dnf -y install python3 HandBrake libdvdcss
+          python3 --version
+          HandBrakeCLI --version 2>/dev/null
+      - name: Launch and rip
+        run: |
+          ./disc2jelly/start_linux.sh > app.log 2>&1 &
+          python3 .github/scripts/e2e.py --require-dvdcss \
+            --drive "$PWD/test.iso" --output "$PWD/library" || { cat app.log; exit 1; }
