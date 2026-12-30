@@ -223,12 +223,14 @@ class WebDAVClient:
     def __init__(self, base_url: str, user: str, password: str): ...
     def ensure_dirs(self, rel_dir: str) -> None      # iterative MKCOL per segment; 405=exists ok, 409=parent missing (create parents first)
     def upload(self, local: Path, rel_dest: str, emit, cancel, job_id: str) -> None  # percent events stage "UPLOAD"
+    # requests without a file (MKCOL, PROPFIND, OPTIONS): 60 s timeout, 3 attempts, new connection each
+    # upload() starts on a new connection: the last one may date from before the encode
     def preflight(self) -> None                      # raises on no connection, 401, 404
     def test_connection(self) -> tuple[bool, str]    # PROPFIND Depth:0 on base_url; returns (ok, message)
 ```
 - **URL-encode every path segment** (spaces, non-ASCII). Auth: HTTP Basic (recommend app passwords in README).
 - **Large files (≥ 256 MiB) on Nextcloud/ownCloud** (detected by `base_url` containing `/dav/files/<user>`, the shape the uploads root is derived from): use Nextcloud chunking v2 (info.md §5.3): MKCOL `<uploads-root>/<uuid>/` (uploads root derived from base_url by replacing `/dav/files/<user>` with `/dav/uploads/<user>`; every chunk request carries `Destination: <final url>` header) → PUT numeric zero-padded chunks (64 MiB each, names 000001..; header `OC-Total-Length: <size>`) → `MOVE <dir>/.file` with `Destination` final URL. On any chunking error, abort (DELETE upload dir) and raise — do NOT silently fall back to plain PUT for multi-GB files.
-- Small files — and **files of any size on plain WebDAV servers** (rclone, nginx `dav_methods`, Apache `mod_dav`), which cannot speak chunking v2: plain streamed PUT (file object as data, 8 MiB read chunks for progress). Cancel → abort request, cleanup remote temp if chunked.
+- Small files — and **files of any size on plain WebDAV servers** (rclone, nginx `dav_methods`, Apache `mod_dav`), which cannot speak chunking v2: plain streamed PUT (file object as data, 8 MiB read chunks for progress) to `<name>.<random>.upload`, then MOVE, so a broken upload never damages a film already there. Servers that do not offer MOVE get the PUT directly. Cancel → abort request, cleanup remote temp if chunked.
 - Errors raise `WebDAVError` with HTTP status + server text. Handle: 401/403 auth, 404 parent missing, 507 quota.
 
 ### Jobs/queue (`jobs.py`) — SACRED CONTRACT

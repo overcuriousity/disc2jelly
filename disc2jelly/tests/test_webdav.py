@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import http.server
+import re
 import threading
 
 import pytest
@@ -489,8 +491,11 @@ def test_chunked_move_redirect_is_error(monkeypatch, tmp_path, tiny_limits):
     assert methods(server)[-1] == "DELETE"  # transfer dir aborted
 
 
-def test_plain_put_cancel_mid_stream_deletes_destination(monkeypatch, tmp_path):
-    """Cancelling a plain PUT mid-stream removes the partial remote file."""
+@pytest.mark.parametrize("base, deleted", [
+    ("https://streaming.example/dav", ["https://streaming.example/dav/" + "F.mkv"]),
+    (BASE, []),  # Nextcloud keeps the old file until a PUT is complete
+])
+def test_cancel_mid_put_deletes_only_what_is_partial(monkeypatch, tmp_path, base, deleted):
     monkeypatch.setattr(webdav, "PROGRESS_GRANULARITY", 65536)
     cancel = threading.Event()
 
@@ -498,12 +503,11 @@ def test_plain_put_cancel_mid_stream_deletes_destination(monkeypatch, tmp_path):
         if ev.get("percent"):  # ignore the 0% "starting" event
             cancel.set()       # user cancels once bytes are flowing
 
-    client, server = make_client(monkeypatch, ok_handler)
+    client, server = make_client(monkeypatch, ok_handler, base_url=base)
     local = write_file(tmp_path, 512 * 1024)
     with pytest.raises(WebDAVError, match="cancelled"):
-        client.upload(local, DEST_REL, emit, cancel, "j")
-    deletes = [c for c in server.calls if c["method"] == "DELETE"]
-    assert deletes and deletes[-1]["url"] == DEST_URL
+        client.upload(local, "F.mkv", emit, cancel, "j")
+    assert [c["url"] for c in server.calls if c["method"] == "DELETE"] == deleted
 
 
 def test_chunked_upload_cancel_before_move_aborts(monkeypatch, tmp_path, tiny_limits):
@@ -538,3 +542,132 @@ def test_preflight_raises_when_an_upload_cannot_succeed(monkeypatch, status):
 def test_preflight_tolerates_servers_without_propfind(monkeypatch, status):
     client, _ = make_client(monkeypatch, lambda *a: FakeResponse(status))
     client.preflight()
+
+
+# ---------------------------------------------------------------------------
+# Connections that die between the check and the upload
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_wait(monkeypatch):
+    monkeypatch.setattr(webdav, "RETRY_WAIT_S", 0)
+
+
+def test_upload_does_not_reuse_the_connection_from_before_the_encode(monkeypatch, tmp_path):
+    """Real sockets: every connection answers one request, then plays dead."""
+    seen: list[str] = []
+    release = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _any(self):
+            if getattr(self, "used", None) and seen[-1] == "PROPFIND":
+                release.wait(20)  # never answers
+                self.close_connection = True
+                return
+            self.used = True
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(self.command)
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_PROPFIND = do_MKCOL = do_OPTIONS = do_PUT = _any
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(webdav, "SHORT_TIMEOUT", (5, 5))
+    monkeypatch.setattr(webdav, "SHORT_ATTEMPTS", 1)
+    try:
+        client = WebDAVClient(f"http://127.0.0.1:{server.server_port}/dav", "u", "p")
+        client.preflight()
+        client.upload(write_file(tmp_path, 100), "movies/F.mkv", None, threading.Event(), "j")
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+    assert seen == ["PROPFIND", "MKCOL", "OPTIONS", "PUT"]
+
+
+def test_mkcol_is_retried_after_a_timeout(monkeypatch, no_wait):
+    def handler(method, url, kwargs, calls):
+        if len(calls) < 3:
+            raise requests.ReadTimeout("Read timed out.")
+        return FakeResponse(405)
+
+    client, server = make_client(monkeypatch, handler)
+    client.ensure_dirs("movies")
+    assert methods(server) == ["MKCOL"] * 3
+
+
+def test_a_silent_server_is_an_error_in_the_end(monkeypatch, no_wait):
+    def handler(method, url, kwargs, calls):
+        raise requests.ReadTimeout("Read timed out.")
+
+    client, server = make_client(monkeypatch, handler)
+    with pytest.raises(WebDAVError, match="did not answer after 3 attempts"):
+        client.ensure_dirs("movies")
+
+
+# ---------------------------------------------------------------------------
+# Plain servers: a broken upload must not replace the film already there
+# ---------------------------------------------------------------------------
+
+PLAIN = "https://streaming.example/dav"
+FINAL = PLAIN + "/movies/F.mkv"
+
+
+def _plain_upload(monkeypatch, tmp_path, answers):
+    def handler(method, url, kwargs, calls):
+        answer = answers.get(method, 201)
+        if isinstance(answer, Exception):
+            raise answer
+        resp = FakeResponse(answer)
+        if method == "OPTIONS":
+            resp.headers = {"Allow": "OPTIONS, DELETE, MOVE, PROPFIND"}
+        return resp
+
+    client, server = make_client(monkeypatch, handler, base_url=PLAIN)
+    error = None
+    try:
+        client.upload(write_file(tmp_path, 100), "movies/F.mkv", None,
+                      threading.Event(), "j")
+    except WebDAVError as exc:
+        error = exc
+    return error, [(c["method"], re.sub(r"\.[0-9a-f]{8}\.upload$", ".upload", c["url"]))
+                   for c in server.calls
+                   if c["method"] in ("PUT", "MOVE", "DELETE")], server
+
+
+def test_plain_upload_is_renamed_when_complete(monkeypatch, tmp_path):
+    error, calls, server = _plain_upload(monkeypatch, tmp_path, {})
+    assert error is None
+    assert calls == [("PUT", FINAL + ".upload"), ("MOVE", FINAL + ".upload")]
+    assert server.calls[-1]["headers"] == {"Destination": FINAL, "Overwrite": "T"}
+
+
+def test_broken_plain_upload_never_touches_the_final_name(monkeypatch, tmp_path):
+    error, calls, _ = _plain_upload(
+        monkeypatch, tmp_path, {"PUT": requests.ConnectionError("broken pipe")})
+    assert "broken pipe" in str(error)
+    assert calls == [("PUT", FINAL + ".upload"), ("DELETE", FINAL + ".upload")]
+
+
+def test_cleanup_waits_for_the_server_to_release_the_file(monkeypatch):
+    monkeypatch.setattr(webdav, "DELETE_WAIT_S", 0)
+    client, server = make_client(
+        monkeypatch, lambda m, u, k, calls: FakeResponse(423 if len(calls) < 3 else 204))
+    client._delete_quietly(FINAL)
+    assert methods(server) == ["DELETE"] * 3
+
+
+def test_refused_rename_falls_back_to_a_direct_upload(monkeypatch, tmp_path):
+    error, calls, _ = _plain_upload(monkeypatch, tmp_path, {"MOVE": 502})
+    assert error is None
+    assert calls[-2:] == [("DELETE", FINAL + ".upload"), ("PUT", FINAL)]

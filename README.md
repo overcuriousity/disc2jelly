@@ -173,6 +173,7 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 - **Red "Movie look-up" dot**: the last TMDb request failed; the reason is shown under the search field. Ripping still works, using the name as typed.
 - **No disc found**: Linux — check the user can access the optical drive (`cdrom` group / udev rules).
 - **Saving failed**: the finished file is kept, also across a restart. Fix the cause and press **Try saving again**, or delete the file there. On a season disc the remaining episodes follow, so leave the disc in.
+- **"The server did not answer"**: the WebDAV server accepted the connection but not the request. On the server, check the WebDAV service and that the media drive is mounted and responds.
 - **Upload fails with quota/auth errors**: check Settings → Test server connection; use an app password, not your main password.
 - **Progress bar stalls on "Analyzing source"**: HandBrake is scanning the disc, normal for 1–3 min.
 - **A scratched disc fails partway**: the single-pass pipeline has no intermediate file to retry from. HandBrake pushes through most read errors with artefacts, but a badly damaged disc will lose the job.
