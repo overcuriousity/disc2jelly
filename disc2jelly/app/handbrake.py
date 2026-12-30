@@ -16,11 +16,14 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from pathlib import Path
 from typing import Callable
+
+from . import config, dvdcss
 
 PROGRESS_RE = re.compile(
     r"(Encoding|Muxing): task (\d+) of (\d+), (\d+\.?\d*) %"
@@ -59,10 +62,34 @@ def parse_progress(line: str) -> dict | None:
     }
 
 
-def _clean_env() -> dict:
+def child_env() -> dict:
+    """Environment for HandBrakeCLI, used for scanning and encoding."""
     env = dict(os.environ)
     env["LC_ALL"] = "C"
+    if sys.platform.startswith("win"):
+        # HandBrake loads libdvdcss-2.dll by bare name. The user puts it beside
+        # Disc2Jelly.exe, HandBrakeCLI.exe lives in _internal.
+        env["PATH"] = os.pathsep.join(
+            [*map(str, config.bundled_dirs()), env.get("PATH", "")])
     return env
+
+
+def disc_source(handbrake_path: str, device: str | Path) -> str:
+    """What to pass to HandBrakeCLI's -i for `device`.
+
+    On Windows only libdvdcss can open a bare drive ("E:\\"). Without it
+    HandBrake finds no titles, not even on an unencrypted disc, while the
+    folder on the drive works. With it the drive has to stay a drive: a folder
+    cannot be decrypted.
+    """
+    source = str(device)
+    if not sys.platform.startswith("win") or not re.fullmatch(r"[A-Za-z]:[\\/]?", source):
+        return source
+    search = [Path(handbrake_path).parent, *config.bundled_dirs(),
+              *filter(None, os.environ.get("PATH", "").split(os.pathsep))]
+    if dvdcss.is_available(extra_dirs=search):
+        return source
+    return source[:2] + "\\VIDEO_TS"
 
 
 def _terminate(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
@@ -113,7 +140,7 @@ def encode(
     args = [
         handbrake_path,
         "-i",
-        str(source),
+        disc_source(handbrake_path, source),
         "--title",
         str(title_index),
         "-o",
@@ -150,7 +177,7 @@ def encode(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=_clean_env(),
+            env=child_env(),
             creationflags=NO_WINDOW,
         )
     except OSError as exc:

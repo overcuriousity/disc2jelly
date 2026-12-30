@@ -17,11 +17,10 @@ Failures return [] rather than raising, matching the old disc.py contract.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from dataclasses import dataclass
 
-from .handbrake import NO_WINDOW
+from .handbrake import NO_WINDOW, child_env, disc_source
 
 SCAN_TIMEOUT_S = 300  # a slow DVD drive spins up and reads previews for minutes
 JSON_MARKER = "JSON Title Set:"
@@ -81,7 +80,8 @@ def _mark_duplicates(titles: list[Title]) -> None:
 
 def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Title]:
     """List titles on the disc in `device`, filtered to duration >= min_seconds."""
-    cmd = [handbrake_path, "-i", device, "--title", "0", "--scan", "--json"]
+    cmd = [handbrake_path, "-i", disc_source(handbrake_path, device),
+           "--title", "0", "--scan", "--json"]
     try:
         proc = subprocess.run(
             cmd,
@@ -96,7 +96,7 @@ def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Titl
             encoding="utf-8",
             errors="replace",
             timeout=SCAN_TIMEOUT_S,
-            env={**os.environ, "LC_ALL": "C"},
+            env=child_env(),
             creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
