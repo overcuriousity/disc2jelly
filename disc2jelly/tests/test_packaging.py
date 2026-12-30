@@ -8,6 +8,7 @@ things that broke: the entry script, and the wizard defaults plumbing.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
@@ -68,7 +69,7 @@ def test_lazily_imported_app_modules_are_hidden_imports():
 def test_uvicorn_is_handed_the_app_object():
     """An import string re-imports the module, orphaning the started manager."""
     main_py = (REPO / "disc2jelly" / "app" / "main.py").read_text(encoding="utf-8")
-    assert "uvicorn.run(app," in main_py
+    assert "uvicorn.Config(app," in main_py
     assert 'uvicorn.run("' not in main_py
 
 
@@ -107,3 +108,10 @@ def test_generated_wizard_defaults_are_gitignored():
     """It can hold a password; it must never be committed."""
     ignored = (REPO / ".gitignore").read_text(encoding="utf-8")
     assert "build/wizard_defaults.isi" in ignored
+
+
+def test_linux_launcher_is_executable_and_windows_launcher_is_crlf():
+    """README says ./start_linux.sh; cmd.exe misparses LF-only batch files."""
+    if sys.platform != "win32":
+        assert os.access(REPO / "disc2jelly" / "start_linux.sh", os.X_OK)
+    assert "*.bat text eol=crlf" in (REPO / ".gitattributes").read_text()

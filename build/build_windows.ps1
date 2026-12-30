@@ -55,7 +55,7 @@ Write-Host "== Disc2Jelly Windows build ==" -ForegroundColor Cyan
 Write-Host "`n[1/5] Installing build dependencies..." -ForegroundColor Cyan
 Invoke-Step "pip install --upgrade pip" { python -m pip install --upgrade pip }
 Invoke-Step "pip install -r requirements.txt" { python -m pip install -r requirements.txt }
-Invoke-Step "pip install pyinstaller" { python -m pip install pyinstaller certifi }
+Invoke-Step "pip install pyinstaller" { python -m pip install pyinstaller==6.22.3 certifi }
 
 # 2. Third-party binaries -----------------------------------------------------
 Write-Host "`n[2/5] Fetching HandBrakeCLI..." -ForegroundColor Cyan

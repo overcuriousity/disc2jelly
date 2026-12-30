@@ -49,6 +49,11 @@ def test_embedded_quote_is_doubled_not_left_to_break_the_literal():
     assert '#define DefaultWebdavPassword "a""b"' in out
 
 
+def test_apostrophe_survives_the_pascal_literal_it_is_pasted_into():
+    out = gen.render({"local_path": r"D:\Mum's films"})
+    assert "#define DefaultLocalPath \"D:\\Mum''s films\"" in out
+
+
 def test_default_destination_kind_is_local():
     assert '#define DefaultDestinationKind "local"' in gen.render({})
 
