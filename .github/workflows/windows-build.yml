@@ -5,7 +5,8 @@ name: windows-build
 # clobbered baked values. None of it is visible to pytest, and it cannot be
 # built anywhere but Windows. So build it here and actually start it.
 #
-# What this cannot cover: a real DVD drive, libdvdcss, SmartScreen, and the
+# A mounted DVD image is a CD-ROM drive to Windows, so the installed app also
+# rips one. What this cannot cover: real hardware, libdvdcss, SmartScreen, the
 # wizard's interactive pages (silent install takes the defaults).
 
 on:
@@ -22,14 +23,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test-disc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build a small unencrypted DVD image
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg dvdauthor genisoimage
+          .github/scripts/make_test_disc.sh test.iso
+      - uses: actions/upload-artifact@v7
+        with:
+          name: test-disc
+          path: test.iso
+          retention-days: 1
+
   build:
+    needs: test-disc
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: test-disc
 
       - name: Install Inno Setup
         run: choco install innosetup --no-progress -y
@@ -85,8 +106,10 @@ jobs:
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
           }
 
-      - name: The installer installs, and what it installs runs
+      - name: The installer installs, and what it installs rips a disc
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
         run: |
           $setup = (Get-ChildItem "dist\Disc2Jelly-Setup-*.exe")[0].FullName
           $dir = Join-Path $env:RUNNER_TEMP "d2j"
@@ -95,23 +118,22 @@ jobs:
             "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir"
           $app = Join-Path $dir "Disc2Jelly.exe"
           if (-not (Test-Path $app)) { throw "silent install left no $app" }
+          $defaults = Get-Content "$env:APPDATA\disc2jelly\install_defaults.json" -Raw
+          Write-Host $defaults
+          $want = Join-Path $env:USERPROFILE "Videos\Disc2Jelly"
+          if (($defaults | ConvertFrom-Json).local_path -ne $want) { throw "default folder is not $want" }
 
+          Mount-DiskImage -ImagePath (Resolve-Path test.iso).Path | Out-Null
           $proc = Start-Process -FilePath $app -PassThru
           try {
-            $ok = $false
-            foreach ($i in 1..45) {
-              try {
-                $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 `
-                       "http://127.0.0.1:8642/api/health"
-                if ($r.StatusCode -eq 200) { Write-Host "installed health: $($r.Content)"; $ok = $true; break }
-              } catch { Start-Sleep -Seconds 2 }
-            }
-            if (-not $ok) { throw "the installed app never answered" }
+            python .github\scripts\e2e.py --output (Join-Path $env:RUNNER_TEMP "library")
+            if ($LASTEXITCODE -ne 0) { throw "the installed app could not rip the test disc" }
           } finally {
             if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            Dismount-DiskImage -ImagePath (Resolve-Path test.iso).Path | Out-Null
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: Disc2Jelly-Setup

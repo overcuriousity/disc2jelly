@@ -10,7 +10,7 @@ Both targets emit the same UPLOAD-stage events the frontend already renders.
 
 from __future__ import annotations
 
-import shutil
+import os
 import threading
 from pathlib import Path
 from typing import Callable, Protocol
@@ -28,6 +28,10 @@ class DestinationError(Exception):
 
 
 class Destination(Protocol):
+    def check(self) -> None:
+        """Raise if a file sent now could not arrive."""
+        ...
+
     def send(
         self,
         src: Path,
@@ -47,7 +51,26 @@ class LocalDestination:
     def __init__(self, root: Path | str) -> None:
         if not str(root or "").strip():
             raise DestinationError("No destination folder configured")
-        self.root = Path(root)
+        try:
+            self.root = Path(str(root).strip()).expanduser()
+        except RuntimeError as exc:  # "~unknownuser/..."
+            raise DestinationError(f"Cannot resolve {root}: {exc}") from exc
+        # A relative path would land in whatever directory the app was started
+        # from. On Linux that includes "\\\\nas\\media", which is no path there.
+        if not self.root.is_absolute():
+            raise DestinationError(f"The destination must be a full path, not {root}")
+
+    def check(self) -> None:
+        """The root need not exist yet, but something above it must, writable."""
+        probe = self.root
+        while not os.path.exists(probe):
+            if probe == probe.parent:
+                raise DestinationError(f"Destination not reachable: {self.root}")
+            probe = probe.parent
+        if not probe.is_dir():
+            raise DestinationError(f"Destination is not a folder: {probe}")
+        if not os.access(probe, os.W_OK | os.X_OK):
+            raise DestinationError(f"No permission to write to {probe}")
 
     def _target(self, rel_dest: str) -> Path:
         root = self.root.resolve()
@@ -76,11 +99,15 @@ class LocalDestination:
             total = src.stat().st_size
         except OSError as exc:
             raise DestinationError(f"Cannot read {src}: {exc}") from exc
+        # Written beside the target and renamed when complete: Jellyfin never
+        # sees half a film, and a failed or cancelled re-rip leaves the copy
+        # already in the library alone.
+        part = target.with_name(target.name + ".part")
         copied = 0
         last_event = 0
 
         try:
-            with src.open("rb") as fh_in, target.open("wb") as fh_out:
+            with src.open("rb") as fh_in, part.open("wb") as fh_out:
                 while True:
                     if cancel.is_set():
                         raise DestinationError("Cancelled")
@@ -92,11 +119,12 @@ class LocalDestination:
                     if copied - last_event >= PROGRESS_GRANULARITY:
                         last_event = copied
                         emit(_event(copied, total, rel_dest))
+            os.replace(part, target)
         except DestinationError:
-            target.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
             raise
         except OSError as exc:
-            target.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
             raise DestinationError(f"Write failed: {exc}") from exc
 
         emit(_event(total, total, rel_dest))
@@ -119,6 +147,9 @@ def _event(done: int, total: int, rel_dest: str) -> dict:
 class WebDavDestination:
     def __init__(self, client: object) -> None:
         self.client = client
+
+    def check(self) -> None:
+        self.client.preflight()
 
     def send(
         self,

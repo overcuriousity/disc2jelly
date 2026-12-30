@@ -200,3 +200,50 @@ def test_list_drives_never_raises_on_a_broken_backend(
     monkeypatch.setattr(drives.sys, "platform", "win32")
     monkeypatch.setattr(drives, "_windows_drives", boom)
     assert drives.list_drives() == []
+
+
+# --- media presence and labels against real kernel behaviour ----------------
+
+
+def test_linux_placeholder_capacity_is_an_empty_tray(tmp_path: Path) -> None:
+    """sr.c reports 0x1fffff sectors, not 0, when there is no disc."""
+    dev, sysb, bylabel = _linux_tree(tmp_path, {"sr0": (0x1FFFFF, None)})
+    assert drives._list_drives_linux(dev, sysb, bylabel)[0].has_disc is False
+
+
+@pytest.mark.parametrize(("status", "expected"), [
+    (drives.CDS_DISC_OK, True),
+    (drives.CDS_DRIVE_NOT_READY, True),  # spinning up
+    (drives.CDS_NO_DISC, False),
+    (drives.CDS_TRAY_OPEN, False),
+    (0, True),     # CDS_NO_INFO: fall back to the sysfs size
+    (None, True),  # ioctl impossible: likewise
+])
+def test_linux_drive_status_wins_over_sysfs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int | None, expected: bool
+) -> None:
+    # The size keeps its old value after a disc is taken out.
+    dev, sysb, bylabel = _linux_tree(tmp_path, {"sr0": (4_600_000, None)})
+    monkeypatch.setattr(drives, "_linux_drive_status", lambda node: status)
+    assert drives._list_drives_linux(dev, sysb, bylabel)[0].has_disc is expected
+
+
+def test_udev_escapes_in_labels_are_decoded() -> None:
+    assert drives._decode_udev_name(r"BREAKING\x20BAD") == "BREAKING BAD"
+    assert drives._decode_udev_name(r"F\xc3\xbcr") == "Für"
+    assert drives._decode_udev_name("THE_MATRIX") == "THE_MATRIX"
+
+
+def test_windows_suppresses_the_insert_a_disc_message_box(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modes: list[int] = []
+
+    class _Modes(_FakeKernel32):
+        def SetThreadErrorMode(self, mode, old):  # noqa: N802
+            modes.append(mode)
+
+    k32 = _Modes(_bits("E"), {"E:\\": DRIVE_CDROM}, {})
+    monkeypatch.setattr(ctypes, "windll", type("W", (), {"kernel32": k32}), raising=False)
+    assert drives._windows_drives()[0].has_disc is False
+    assert modes == [drives.SEM_FAILCRITICALERRORS, 0]

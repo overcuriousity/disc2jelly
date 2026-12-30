@@ -104,7 +104,9 @@ begin
   if '{#DefaultLocalPath}' <> '' then
     LocalPage.Values[0] := '{#DefaultLocalPath}'
   else
-    LocalPage.Values[0] := ExpandConstant('{userdocs}\..\Videos\Disc2Jelly');
+    { Not relative to {userdocs}: OneDrive often redirects Documents, and
+      every film would then be synced to the cloud. }
+    LocalPage.Values[0] := ExpandConstant('{%USERPROFILE}\Videos\Disc2Jelly');
 
   WebdavPage := CreateInputQueryPage(LocalPage.ID,
     'WebDAV server', 'Where should Disc2Jelly upload films?',

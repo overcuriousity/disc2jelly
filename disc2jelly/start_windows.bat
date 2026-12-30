@@ -29,33 +29,36 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if not exist ".venv" (
+REM The stamp is a copy of the requirements it was installed from, so an update
+REM of Disc2Jelly reinstalls. The import check catches a removed or replaced Python.
+set READY=
+fc /b "%REQ%" ".venv\.deps_installed" >nul 2>nul && set READY=1
+if defined READY (
+    .venv\Scripts\python.exe -c "import fastapi, requests, uvicorn" >nul 2>nul || set READY=
+)
+
+if defined READY (
+    echo Dependencies already installed - skipping ^(delete .venv\.deps_installed to force^).
+) else (
     echo Creating virtual environment ^(.venv^)...
-    %PY% -m venv .venv
+    %PY% -m venv --clear .venv
     if errorlevel 1 (
         echo Could not create the virtual environment.
         pause
         exit /b 1
     )
-)
-
-call .venv\Scripts\activate.bat
-
-if exist ".venv\.deps_installed" (
-    echo Dependencies already installed - skipping ^(delete .venv\.deps_installed to force^).
-) else (
     echo Installing dependencies...
-    python -m pip install --quiet --upgrade pip
-    python -m pip install --quiet -r "%REQ%"
+    .venv\Scripts\python.exe -m pip install --quiet --upgrade pip
+    .venv\Scripts\python.exe -m pip install --quiet -r "%REQ%"
     if errorlevel 1 (
         echo Dependency installation failed.
         pause
         exit /b 1
     )
-    type nul > ".venv\.deps_installed"
+    copy /y "%REQ%" ".venv\.deps_installed" >nul
 )
 
 echo Starting Disc2Jelly - your browser will open at http://127.0.0.1:8642
-python -m app.main
+.venv\Scripts\python.exe -m app.main
 
 endlocal

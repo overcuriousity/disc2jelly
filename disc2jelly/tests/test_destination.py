@@ -181,3 +181,52 @@ def test_for_config_local_without_a_path_uses_the_zero_config_default(
     monkeypatch.setattr(destination, "DEFAULT_LOCAL_ROOT", tmp_path / "Videos/Disc2Jelly")
     dest = for_config(_Cfg(destination_kind="local", local_path=""))
     assert dest.root == tmp_path / "Videos/Disc2Jelly"
+
+
+# --- replacing files, unusable roots ----------------------------------------
+
+
+def test_cancelled_rerip_keeps_the_copy_already_in_the_library(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    root.mkdir()
+    (root / "a.mkv").write_bytes(b"the good copy")
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(DestinationError):
+        LocalDestination(root).send(_source(tmp_path), "a.mkv", lambda e: None, cancel, "j")
+    assert (root / "a.mkv").read_bytes() == b"the good copy"
+    assert [p.name for p in root.iterdir()] == ["a.mkv"]
+
+
+def test_target_name_appears_only_once_complete(tmp_path: Path) -> None:
+    root = tmp_path / "out"
+    seen: list[bool] = []
+    LocalDestination(root).send(
+        _source(tmp_path, size=20 * 1024 * 1024), "a.mkv",
+        lambda e: seen.append((root / "a.mkv").exists()), threading.Event(), "j")
+    assert seen[0] is False and seen[-1] is True
+
+
+def test_tilde_is_the_home_directory(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    assert LocalDestination("~/Films").root == tmp_path / "Films"
+
+
+def test_relative_root_is_refused() -> None:
+    with pytest.raises(DestinationError, match="full path"):
+        LocalDestination("Films")
+
+
+def test_check_accepts_a_root_that_does_not_exist_yet(tmp_path: Path) -> None:
+    LocalDestination(tmp_path / "Videos" / "Disc2Jelly").check()
+    assert not (tmp_path / "Videos").exists()
+
+
+def test_check_refuses_a_file_and_an_unwritable_folder(monkeypatch, tmp_path: Path) -> None:
+    (tmp_path / "file").touch()
+    with pytest.raises(DestinationError, match="not a folder"):
+        LocalDestination(tmp_path / "file" / "sub").check()
+    monkeypatch.setattr(destination.os, "access", lambda *a: False)
+    with pytest.raises(DestinationError, match="permission"):
+        LocalDestination(tmp_path).check()

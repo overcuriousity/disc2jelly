@@ -13,6 +13,7 @@ const state = {
   chosen: null,           // {tmdb_id: number|null, title: string, year: number|null}
   jobs: {},               // job_id -> {info, encPct, upPct, fps, eta, status, error}
   logLines: [],
+  lookupFailed: false,    // the last TMDb request errored
 };
 
 /* ---------------------------------------------------------------- helpers */
@@ -35,9 +36,10 @@ async function api(path, options) {
 }
 
 function fmtDuration(seconds) {
-  const s = Math.max(0, Math.round(seconds || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.round((s % 3600) / 60);
+  // Round to minutes first, or 1:59:50 reads "1 h 60 min".
+  const total = Math.round(Math.max(0, seconds || 0) / 60);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   if (h > 0) return h + " h " + m + " min";
   return m + " min";
 }
@@ -63,7 +65,8 @@ async function refreshHealth() {
     setDot("dot-dvdcss", h.dvdcss_ok === undefined ? null : h.dvdcss_ok);
     setDot("dot-handbrake", h.binaries && h.binaries.handbrake);
     setDot("dot-destination", h.destination_ok === null ? null : h.destination_ok);
-    setDot("dot-tmdb", h.tmdb_key_set ? true : null);
+    // A saved key is not proof that it works.
+    setDot("dot-tmdb", h.tmdb_key_set ? !state.lookupFailed : null);
     showDvdCssHint(h.dvdcss_ok === false ? (h.dvdcss_hint || "") : "");
   } catch (e) {
     ["dot-dvdcss", "dot-handbrake", "dot-destination", "dot-tmdb"]
@@ -82,7 +85,7 @@ async function scanDrives() {
     state.drives = drives.filter((d) => d.has_disc);
     if (state.drives.length === 0) {
       $("disc-status").textContent =
-        "No disc found. Put a DVD or Blu-ray in the drive, then press “Look for a disc”.";
+        "No disc found. Put a DVD in the drive, then press “Look for a disc”.";
       return;
     }
     const driveField = $("drive-field");
@@ -114,7 +117,10 @@ async function loadTitles(device) {
     const titles = await api("/api/titles?device=" + encodeURIComponent(drive.device));
     state.titles = titles;
     if (!titles.length) {
-      $("disc-status").textContent = "The disc has no movie titles on it.";
+      $("disc-status").textContent =
+        "No videos could be read from this disc. It may be damaged, encrypted " +
+        "without libdvdcss installed, or hold only videos shorter than the " +
+        "minimum length in Settings → Advanced.";
       return;
     }
     $("disc-status").textContent = "";
@@ -132,8 +138,7 @@ async function loadTitles(device) {
     titles.forEach((t, i) => {
       const opt = document.createElement("option");
       opt.value = String(t.index);
-      opt.textContent = (t.name || ("Title " + t.index)) +
-        " — " + fmtDuration(t.duration_s) + ", " + t.chapters + " chapters" +
+      opt.textContent = titleName(t) + " — " + fmtDuration(t.duration_s) + ", " + t.chapters + " chapters" +
         (t.duplicate_of ? " (same as title " + t.duplicate_of + ")" : "");
       if (i === mainIdx) opt.selected = true;
       sel.appendChild(opt);
@@ -149,18 +154,25 @@ async function loadTitles(device) {
       cb.value = String(t.index);
       label.appendChild(cb);
       label.appendChild(document.createTextNode(
-        (t.name || ("Title " + t.index)) + " — " + fmtDuration(t.duration_s)));
+        titleName(t) + " — " + fmtDuration(t.duration_s)));
       extras.appendChild(label);
     });
     $("extras-details").hidden = titles.length <= 1;
 
     buildEpisodeRows();
     resetMovieChoice();
+    // Leftovers from the previous disc would be searched for, or ripped as.
+    ["movie-search", "manual-title", "manual-year"]
+      .forEach((id) => { $(id).value = ""; });
     await applyDiscHint(drive.label || "");
   } catch (e) {
     $("disc-status").textContent = "Could not read the disc: " + e.message;
   }
 }
+
+/* HandBrake names every DVD title after the disc's volume label, so only the
+   number tells them apart. */
+function titleName(t) { return "Title " + t.index; }
 
 /* -------------------------------------------------------- series episodes */
 
@@ -192,7 +204,7 @@ function buildEpisodeRows() {
     row.appendChild(cb);
     row.appendChild(num);
     row.appendChild(document.createTextNode(
-      " " + fmtDuration(t.duration_s) +
+      " " + titleName(t) + ", " + fmtDuration(t.duration_s) +
       (t.duplicate_of ? " (same as title " + t.duplicate_of + ") " : " ")));
     row.appendChild(name);
     list.appendChild(row);
@@ -218,7 +230,7 @@ function renumberEpisodes() {
 /* Show the TMDb episode title next to each number so a wrong ordering is
    visible before anything is encoded. */
 function labelEpisodesFromTmdb() {
-  const season = parseInt($("season-input").value, 10);
+  const season = currentSeason();
   $("episode-list").querySelectorAll(".episode-row").forEach((row) => {
     const num = parseInt(row.querySelector(".episode-number").value, 10);
     const match = state.episodes.find(
@@ -227,14 +239,20 @@ function labelEpisodesFromTmdb() {
   });
 }
 
+/* Season 0 is Jellyfin's "Specials", so only a blank field means season 1. */
+function currentSeason() {
+  const n = parseInt($("season-input").value, 10);
+  return Number.isFinite(n) ? n : 1;
+}
+
+/* Every ticked row; `episode` is NaN where the number was left blank. */
 function collectEpisodes() {
-  const season = parseInt($("season-input").value, 10) || 1;
+  const season = currentSeason();
   const out = [];
   $("episode-list").querySelectorAll(".episode-row").forEach((row) => {
     const cb = row.querySelector("input[type=checkbox]");
     if (!cb.checked) return;
     const episode = parseInt(row.querySelector(".episode-number").value, 10);
-    if (!episode) return;
     const match = state.episodes.find(
       (e) => e.season === season && e.episode === episode);
     out.push({
@@ -253,7 +271,7 @@ async function loadSeasonEpisodes() {
     labelEpisodesFromTmdb();
     return;
   }
-  const season = parseInt($("season-input").value, 10) || 1;
+  const season = currentSeason();
   try {
     state.episodes = await api(
       "/api/tmdb/tv/" + state.chosen.tmdb_id + "/season/" + season);
@@ -312,12 +330,42 @@ function resetMovieChoice() {
   $("movie-search-field").hidden = true;
   $("search-results").innerHTML = "";
   $("rip-btn").disabled = true;
+  $("rip-hint").textContent = "Pick the movie above, then press the big button.";
+}
+
+/* The look-up is a convenience: without a result the name as it stands is
+   used, so the big button never depends on TMDb being reachable. */
+function useNameAsTyped(name, reason) {
+  showSearchMessage(reason);
+  state.chosen = { tmdb_id: null, title: name, year: null };
+  const el = $("chosen-movie");
+  el.textContent = "Will be saved as: " + name;
+  el.hidden = false;
+  $("rip-btn").disabled = false;
+  $("rip-hint").textContent =
+    "Ready. To add the year or change the name, search again or type it by hand.";
+}
+
+async function lookup(q) {
+  try {
+    const matches = await api(searchUrl(q));
+    state.lookupFailed = false;
+    return matches;
+  } catch (e) {
+    state.lookupFailed = true;
+    throw e;
+  } finally {
+    refreshHealth();
+  }
 }
 
 async function suggestMovie(label) {
-  if (!label) return;
+  if (!label) {
+    showMovieSearch("");
+    return;
+  }
   try {
-    const matches = await api(searchUrl(label));
+    const matches = await lookup(label);
     if (matches && matches.length > 0) {
       const m = matches[0];
       $("suggestion-title").textContent =
@@ -328,10 +376,11 @@ async function suggestMovie(label) {
       $("suggestion").hidden = false;
     } else {
       showMovieSearch(label);
+      useNameAsTyped(label, "Nothing found for this disc's name.");
     }
   } catch (e) {
-    // No API key configured or lookup failed — manual entry still works.
     showMovieSearch(label);
+    useNameAsTyped(label, e.message);
   }
 }
 
@@ -371,22 +420,32 @@ function syncDestinationFields() {
     .forEach((id) => { $(id).hidden = !webdav; });
 }
 
+/* A disabled row in the result list: errors and "nothing found". */
+function showSearchMessage(text) {
+  const li = document.createElement("li");
+  const b = document.createElement("button");
+  b.textContent = text;
+  b.disabled = true;
+  li.appendChild(b);
+  $("search-results").replaceChildren(li);
+}
+
 async function searchMovies() {
   const q = $("movie-search").value.trim();
   if (!q) return;
   const list = $("search-results");
   list.innerHTML = "";
   try {
-    const matches = await api(searchUrl(q));
+    const matches = await lookup(q);
     if (!matches.length) {
-      const li = document.createElement("li");
-      const b = document.createElement("button");
-      b.textContent = "Nothing found — try different words, or type the name by hand below.";
-      b.disabled = true;
-      li.appendChild(b);
-      list.appendChild(li);
+      useNameAsTyped(q, "Nothing found — try different words, or type the name by hand below.");
       return;
     }
+    // There is something to pick again, so drop any stand-in name.
+    state.chosen = null;
+    $("chosen-movie").hidden = true;
+    $("rip-btn").disabled = true;
+    $("rip-hint").textContent = "Pick the movie above, then press the big button.";
     matches.slice(0, 8).forEach((m) => {
       const li = document.createElement("li");
       const b = document.createElement("button");
@@ -398,6 +457,7 @@ async function searchMovies() {
     });
   } catch (e) {
     log("Movie search failed: " + e.message);
+    useNameAsTyped(q, e.message);
   }
 }
 
@@ -418,6 +478,10 @@ async function startRip() {
     body.episodes = collectEpisodes();
     if (!body.episodes.length) {
       alert("Tick at least one episode first.");
+      return;
+    }
+    if (body.episodes.some((e) => !e.episode)) {
+      alert("Every ticked episode needs a number.");
       return;
     }
   } else {

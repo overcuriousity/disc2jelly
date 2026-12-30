@@ -21,6 +21,8 @@ import os
 import subprocess
 from dataclasses import dataclass
 
+from .handbrake import NO_WINDOW
+
 SCAN_TIMEOUT_S = 300  # a slow DVD drive spins up and reads previews for minutes
 JSON_MARKER = "JSON Title Set:"
 
@@ -83,6 +85,7 @@ def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Titl
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             # NOT stderr=STDOUT. libhb logs to stderr while the JSON goes to
             # stdout; merging them interleaves log lines *inside* the JSON
@@ -94,6 +97,7 @@ def scan_titles(handbrake_path: str, device: str, min_seconds: int) -> list[Titl
             errors="replace",
             timeout=SCAN_TIMEOUT_S,
             env={**os.environ, "LC_ALL": "C"},
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):
         return []

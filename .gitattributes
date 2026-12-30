@@ -1,0 +1,3 @@
+# cmd.exe misparses batch files with bare LF; bash rejects CRLF.
+*.bat text eol=crlf
+*.sh  text eol=lf

@@ -145,7 +145,11 @@ def _tmdb_get(api_key: str, url: str, params: dict[str, str]) -> dict:
     try:
         resp = requests.get(url, params=params, headers=headers, timeout=REQUEST_TIMEOUT)
     except requests.RequestException as exc:
-        raise MetadataError(f"TMDb request failed: {exc}") from exc
+        # The text quotes the whole URL, api_key parameter included, and ends
+        # up in the UI's log — which people paste into bug reports.
+        raise MetadataError(
+            f"TMDb request failed: {str(exc).replace(credential, '***')}"
+        ) from None
 
     if resp.status_code == 401:
         raise MetadataError(
@@ -319,17 +323,7 @@ def clean_query(disc_label: str) -> str:
     "THE_MATRIX_16X9" -> "the Matrix"-style title case ("The Matrix" casing
     per normal title-case rules), "LOTR_FOTR_D1" -> "Lotr Fotr".
     """
-    label = (disc_label or "").strip()
-    if not label:
-        return ""
-    tokens = [t for t in _SPLIT_RE.split(label) if t]
-    kept = [t for t in tokens if not _is_noise(t)]
-    if not kept:  # everything was noise; fall back to raw tokens
-        kept = tokens
-    all_caps_mode = all(t.isupper() or t.isdigit() for t in kept) and any(
-        t.isalpha() for t in kept
-    )
-    return _title_case(kept, all_caps_mode)
+    return parse_disc_label(disc_label).title
 
 
 def _extract_markers(tokens: list[str]) -> tuple[list[str], int | None, int | None]:

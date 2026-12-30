@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import requests
 
 from app import metadata
 from app.metadata import (
@@ -269,3 +270,15 @@ def test_clean_root_normalises_windows_separators() -> None:
     from app.metadata import clean_root
 
     assert clean_root(r"media\movies", "Movies") == "media/movies"
+
+
+def test_connection_error_does_not_quote_the_api_key(monkeypatch):
+    """requests puts the full URL, ?api_key= included, into its message."""
+    def refuse(url, params, **kwargs):
+        raise requests.ConnectionError(f"Max retries exceeded: {url}?api_key={params['api_key']}")
+
+    monkeypatch.setattr(metadata.requests, "get", refuse)
+    with pytest.raises(metadata.MetadataError) as excinfo:
+        metadata.search_movies("s3cretkey", "Obsession")
+    assert "Max retries exceeded" in str(excinfo.value)
+    assert "s3cretkey" not in str(excinfo.value)

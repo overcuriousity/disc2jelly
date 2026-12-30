@@ -32,13 +32,13 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 VENDOR_DIR = REPO_ROOT / "disc2jelly" / "vendor"
 
-HANDBRAKE_VERSION = "1.9.2"
+HANDBRAKE_VERSION = "1.12.0"
 HANDBRAKE_URL = (
     f"https://github.com/HandBrake/HandBrake/releases/download/"
     f"{HANDBRAKE_VERSION}/HandBrakeCLI-{HANDBRAKE_VERSION}-win-x86_64.zip"
 )
 # Re-pin after a version bump: python build/fetch_deps.py --print-hashes
-HANDBRAKE_SHA256 = "cc875eda177a4105b99664136719c893db989a4456c4d3a9fc9e8d8742018413"
+HANDBRAKE_SHA256 = "1b2e6b7dbd78e434d681a5171f779358ea0b4b73392fc182804c146bd37af4b7"
 
 # GPLv2 licence texts inside the archive. HandBrakeCLI is redistributed by the
 # installer, so these have to travel with it. disc2jelly.spec collects them

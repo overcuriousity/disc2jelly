@@ -106,10 +106,13 @@ class StageFuncs:
       encode(source: str, title_index: int, dst: Path, profile: str,
              quality: int, emit, cancel) -> Path
       send(local: Path, rel_dest: str, emit, cancel, job_id: str) -> None
+      check() -> None: raises when the destination is unusable, so that shows
+             up before hours of encoding rather than after
     """
 
     encode: Callable[[str, int, Path, str, int, EmitFn, threading.Event], Path]
     send: Callable[[Path, str, EmitFn, threading.Event, str], None]
+    check: Callable[[], None] = lambda: None
 
 
 def _resolve_handbrake(cfg: Any) -> str:
@@ -143,7 +146,7 @@ def _default_stages(cfg: Any) -> StageFuncs:
              cancel: threading.Event, job_id: str) -> None:
         target.send(local, rel_dest, emit, cancel, job_id)
 
-    return StageFuncs(encode=encode, send=send)
+    return StageFuncs(encode=encode, send=send, check=target.check)
 
 
 def _work_root(cfg: Any) -> Path:
@@ -187,6 +190,12 @@ class JobManager:
                 and frozenset(existing.title_indices) == wanted
                 for existing in self._jobs.values()
             )
+
+    def is_reading(self, drive: str) -> bool:
+        """True while a job is encoding straight off the disc in `drive`."""
+        with self._lock:
+            return any(job.drive == drive and job.status is Stage.ENCODE
+                       for job in self._jobs.values())
 
     def create_job(self, drive: str, targets: list[TitleTarget],
                    tmdb_id: int | None, display_title: str, year: int | None,
@@ -358,6 +367,7 @@ class JobManager:
         n = len(job.targets)
 
         try:
+            stages.check()
             # Encode and send one title at a time: a season disc never stacks
             # several finished files on the temp drive at once.
             for i, target in enumerate(job.targets, start=1):

@@ -303,3 +303,43 @@ def test_encode_creates_the_destination_parent(
         )
 
     assert dst.parent.is_dir()
+
+
+def _encode(tmp_path: Path, events: list[dict]) -> Path:
+    dst = tmp_path / "out.mkv"
+    dst.write_bytes(b"out")
+    return handbrake.encode(
+        "HandBrakeCLI", "/dev/sr0", 1, dst, "hevc", 18, events.append, threading.Event()
+    )
+
+
+def test_encode_keeps_the_original_audio(monkeypatch, tmp_path: Path) -> None:
+    """HandBrakeCLI's own default is a lossy stereo downmix, even of 5.1."""
+    made = _patch_popen(monkeypatch, _fixture_text())
+    _encode(tmp_path, [])
+    args = made[0].args
+    assert args[args.index("--aencoder") + 1] == "copy"
+    assert args[args.index("--audio-fallback") + 1] == "flac16"
+
+
+def test_encode_deinterlaces_combed_frames(monkeypatch, tmp_path: Path) -> None:
+    made = _patch_popen(monkeypatch, _fixture_text())
+    _encode(tmp_path, [])
+    assert "--comb-detect" in made[0].args and "--decomb" in made[0].args
+
+
+def test_encode_child_has_no_stdin_and_no_console(monkeypatch, tmp_path: Path) -> None:
+    made = _patch_popen(monkeypatch, _fixture_text())
+    _encode(tmp_path, [])
+    assert made[0].kwargs["stdin"] == handbrake.subprocess.DEVNULL
+    assert made[0].kwargs["creationflags"] == getattr(
+        handbrake.subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def test_failed_encode_reports_what_handbrake_said(monkeypatch, tmp_path: Path) -> None:
+    _patch_popen(monkeypatch, "Encoding: task 1 of 1, 1.00 %\nlibdvdread: read error\n", rc=3)
+    events: list[dict] = []
+    with pytest.raises(handbrake.EncodeError, match="code 3"):
+        _encode(tmp_path, events)
+    assert events[-1]["status"] == "error"
+    assert events[-1]["log"] == "libdvdread: read error"

@@ -34,9 +34,21 @@ Build it from source, or copy the file from a player installation that already h
 
 | Component | Package |
 |---|---|
-| Python ≥ 3.11 | `python3`, `python3-venv` |
+| Python ≥ 3.11 | `python3`, plus `python3-venv` on Debian/Ubuntu |
 | HandBrakeCLI | `handbrake-cli` (Debian/Ubuntu), `HandBrake` (Fedora/RPM Fusion — the CLI ships in the main package; the old `HandBrake-cli` split no longer exists) |
-| libdvdcss | `libdvdcss2` via `libdvd-pkg` (Debian/Ubuntu), `libdvdcss` (Fedora/RPM Fusion) |
+| libdvdcss | `libdvdcss2` via `libdvd-pkg` (Debian/Ubuntu), `libdvdcss` (Fedora, RPM Fusion's separate *free-tainted* repository) |
+
+On Fedora, all of it:
+
+```bash
+sudo dnf install "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+```
+```bash
+sudo dnf install rpmfusion-free-release-tainted
+```
+```bash
+sudo dnf install python3 HandBrake libdvdcss
+```
 
 A TMDb API key is optional — without one, type film and series names by hand.
 
@@ -71,7 +83,7 @@ download the zip in a browser and hand it over — the pinned checksum is still
 enforced:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build\build_windows.ps1 -HandBrakeArchive C:\path\HandBrakeCLI-1.9.2-win-x86_64.zip
+powershell -ExecutionPolicy Bypass -File build\build_windows.ps1 -HandBrakeArchive C:\path\HandBrakeCLI-1.12.0-win-x86_64.zip
 ```
 
 HandBrakeCLI is pinned to a SHA-256 in `build/fetch_deps.py`, which refuses to build if the
@@ -100,7 +112,7 @@ Temp space is small now: the single-pass pipeline never writes a raw disc image,
 
 ## Daily use (the wife workflow)
 
-1. Insert disc. The disc panel updates automatically (or click **Rescan**).
+1. Insert disc. Open or reload the page, or click **Look for a disc**.
 2. The app shows the main title (longest) and its best TMDb guess: **"We think this is: Movie (Year)"**.
    - Wrong guess? Click **Search other** or type the title manually.
 3. Choose profile: **Smaller file (HEVC)** (default) or **Maximum compatibility (H.264)**.
@@ -140,7 +152,7 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 
 ## Encoding defaults
 
-- Container: MKV. Video: x265 RF 18 (HEVC) or x264 RF 16. Audio: all tracks passthrough. Subtitles: all, none burned in. Chapter markers kept.
+- Container: MKV. Video: x265 RF 18 (HEVC) or x264 RF 16. Audio: all tracks passed through unchanged (surround included); LPCM and MP2 become lossless FLAC where they cannot be. Subtitles: all, none burned in. Chapter markers kept.
 - The defaults are tuned for DVD, the only source this app handles. RF is
   relative to resolution: at 576 lines every pixel covers far more screen than
   at 1080p, so artefacts that stay invisible at RF 22 on HD show up here. RF 18
@@ -150,6 +162,7 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 - For markedly smaller files at some visible cost, RF 20–22 still looks decent
   on a normal-sized screen. Change it in Settings → Advanced (`hevc_quality` /
   `h264_quality`, lower = better and bigger).
+- Interlaced material is deinterlaced, frame by frame where combing is detected.
 - No upscaling, ever. A PAL DVD is 720×576 (displayed 1024×576) and stays that
   way; scaling to 1080p adds pixels, not detail.
 
@@ -157,11 +170,12 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 
 - **Red "Disc reader" dot**: libdvdcss is missing, and the banner names the folder it belongs in. Windows: put `libdvdcss-2.dll` there and restart. Linux: install your distro's `libdvdcss` package.
 - **Red "Movie shrinker" dot**: HandBrakeCLI not found. Linux: install it (see [Requirements](#requirements)), or set the path in Settings (`handbrake_path`).
+- **Red "Movie look-up" dot**: the last TMDb request failed; the reason is shown under the search field. Ripping still works, using the name as typed.
 - **No disc found**: Linux — check the user can access the optical drive (`cdrom` group / udev rules).
 - **Upload fails with quota/auth errors**: check Settings → Test server connection; use an app password, not your main password.
 - **Progress bar stalls on "Analyzing source"**: HandBrake is scanning the disc, normal for 1–3 min.
 - **A scratched disc fails partway**: the single-pass pipeline has no intermediate file to retry from. HandBrake pushes through most read errors with artefacts, but a badly damaged disc will lose the job.
-- Logs: open the log pane at the bottom of the page; every raw tool line is there.
+- Logs: open the log pane at the bottom of the page; HandBrake's progress is there, and its last messages when an encode fails.
 
 ## Development
 
@@ -170,14 +184,16 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt   # requirements.txt + pytest/httpx
 cd disc2jelly
 python -m pytest tests -q
-node --test tests/js_badge_logic.test.mjs tests/js_settings_numbers.test.mjs
+node --test tests/*.test.mjs
 python -m app.main
 ```
 
 CI (`.github/workflows/`) runs pytest on Linux **and** Windows — config paths,
 binary discovery and the packaging guards all branch on `sys.platform` — plus a
 `windows-build` job that builds the installer, starts the frozen app and checks
-`/api/health`, then silently installs it and starts that. The frozen build is
+`/api/health`, then silently installs it and has that rip a small DVD image
+mounted as a CD-ROM drive. A `fedora` job installs the packages named above and
+rips the same image through `start_linux.sh`. The frozen build is
 where this project keeps breaking (no std streams, entry-script imports,
 payload directory layout) and none of it is reachable from unit tests.
 

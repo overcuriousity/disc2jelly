@@ -295,6 +295,9 @@ def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path
         def send(self, local, rel_dest, emit, cancel, job_id):
             captured["sent"] = rel_dest
 
+        def check(self):
+            captured["checked"] = True
+
     monkeypatch.setattr(handbrake, "encode", fake_encode)
     monkeypatch.setattr(destination, "for_config", lambda cfg: FakeDest())
     monkeypatch.setattr(jobs, "_resolve_handbrake", lambda cfg: "/fake/HandBrakeCLI")
@@ -309,6 +312,8 @@ def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path
     assert captured["source"] == "/dev/sr0"
     assert captured["title_index"] == 3
     assert captured["sent"] == "Movies/A/A.mkv"
+    stages.check()
+    assert captured["checked"] is True
 
 
 def test_resolve_handbrake_delegates_to_config(monkeypatch, tmp_path):
@@ -330,3 +335,35 @@ def test_has_active_duplicate(tmp_path):
     assert mgr.has_active_duplicate("/dev/sr0", [3, 1]) is True
     assert mgr.has_active_duplicate("/dev/sr0", [1]) is False
     assert mgr.has_active_duplicate("/dev/sr1", [1, 3]) is False
+
+
+def test_unusable_destination_fails_before_encoding(tmp_path):
+    """Not after it, when hours of work would be thrown away."""
+    fake = FakeStages()
+
+    def check() -> None:
+        raise RuntimeError("Destination not reachable")
+
+    cfg = make_cfg(tmp_path)
+    mgr = JobManager(cfg_getter=lambda: cfg, stages=StageFuncs(
+        encode=fake.encode, send=fake.send, check=check))
+    mgr.start()
+    job = mgr.create_job(drive="/dev/sr0", targets=[movie_target()], tmdb_id=None,
+                         display_title="X", year=None, profile="hevc")
+    done = wait_for_status(mgr, job.id, TERMINAL)
+    assert done.status is Stage.ERROR
+    assert done.error == "Destination not reachable"
+    assert fake.encode_calls == 0
+
+
+def test_is_reading_only_while_encoding_from_that_drive(tmp_path):
+    fake = FakeStages(encode_waits_for_cancel=True)
+    mgr = make_manager(tmp_path, fake)
+    job = mgr.create_job(drive="/dev/sr0", targets=[movie_target()], tmdb_id=None,
+                         display_title="X", year=None, profile="hevc")
+    assert fake.encode_started.wait(5)
+    assert mgr.is_reading("/dev/sr0") is True
+    assert mgr.is_reading("/dev/sr1") is False
+    mgr.cancel(job.id)
+    wait_for_status(mgr, job.id, TERMINAL)
+    assert mgr.is_reading("/dev/sr0") is False
