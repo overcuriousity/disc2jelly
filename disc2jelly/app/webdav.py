@@ -16,7 +16,8 @@ OC-Total-Length + Destination headers, MOVE of `.file` to assemble, DELETE of
 the transfer dir to abort. Once a chunked upload has started it never falls
 back to plain PUT — a chunking error aborts the job.
 
-Plain WebDAV servers: single streamed PUT regardless of size.
+Plain WebDAV servers: single streamed PUT regardless of size, to a temporary
+name that is renamed when complete, where the server supports MOVE.
 
 No imports from other disc2jelly app modules (owned by other coders).
 """
@@ -37,6 +38,11 @@ CHUNK_SIZE = 64 * 1024 * 1024         # Nextcloud allows 5 MB..5 GB per chunk
 PROGRESS_GRANULARITY = 8 * 1024 * 1024  # emit at most one progress event per 8 MiB
 CHUNK_NAME_PAD = 6                     # "000001" style zero-padded numeric names
 TIMEOUT = (15, 300)                    # (connect, read) seconds
+# Requests that carry no file: repeatable, so better a short wait and a retry.
+SHORT_TIMEOUT = (15, 60)
+SHORT_ATTEMPTS = 3
+RETRY_WAIT_S = 5
+DELETE_ATTEMPTS, DELETE_WAIT_S = 6, 1
 
 
 class WebDAVError(Exception):
@@ -197,6 +203,23 @@ class WebDAVClient:
             )
         return resp
 
+    def _short_request(self, method: str, url: str, context: str,
+                       cancel: threading.Event | None = None, **kwargs
+                       ) -> requests.Response:
+        """A repeatable request without a body, retried on a new connection."""
+        for attempt in range(1, SHORT_ATTEMPTS + 1):
+            try:
+                return self._request(method, url, context, timeout=SHORT_TIMEOUT, **kwargs)
+            except WebDAVError as exc:
+                self.session.close()
+                if attempt == SHORT_ATTEMPTS:
+                    raise WebDAVError(
+                        f"The server did not answer after {attempt} attempts. {exc}"
+                    ) from exc
+            if (cancel or threading.Event()).wait(RETRY_WAIT_S):
+                raise _UploadCancelled("Upload cancelled")
+        raise AssertionError("unreachable")
+
     # ------------------------------------------------------------------
     # Events
     # ------------------------------------------------------------------
@@ -222,7 +245,7 @@ class WebDAVClient:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
-    def ensure_dirs(self, rel_dir: str) -> None:
+    def ensure_dirs(self, rel_dir: str, cancel: threading.Event | None = None) -> None:
         """Create rel_dir iteratively (MKCOL is not recursive).
 
         405 = already exists (ok). 409 = parent missing -> create parents
@@ -234,11 +257,13 @@ class WebDAVClient:
             if seg
         ]
         for depth in range(1, len(segments) + 1):
-            self._mkcol_segment(segments, depth)
+            self._mkcol_segment(segments, depth, cancel)
 
-    def _mkcol_segment(self, segments: list[str], depth: int, _retry: bool = True) -> None:
+    def _mkcol_segment(self, segments: list[str], depth: int,
+                       cancel: threading.Event | None = None,
+                       _retry: bool = True) -> None:
         url = self.file_url("/".join(segments[:depth]))
-        resp = self._request("MKCOL", url, f"MKCOL {url}")
+        resp = self._short_request("MKCOL", url, f"MKCOL {url}", cancel)
         if resp.status_code == 405:
             return  # collection already exists
         if resp.status_code == 409:
@@ -249,8 +274,8 @@ class WebDAVClient:
                 )
             # Parent collection missing: ensure parents first, then retry.
             for d in range(1, depth):
-                self._mkcol_segment(segments, d)
-            self._mkcol_segment(segments, depth, _retry=False)
+                self._mkcol_segment(segments, d, cancel)
+            self._mkcol_segment(segments, depth, cancel, _retry=False)
             return
         self._raise_for_status(resp, f"MKCOL {url}")
 
@@ -281,11 +306,14 @@ class WebDAVClient:
             # a bad base_url is a config error, not a runtime surprise.
             self.uploads_root()
 
-        parent = _parent_rel(rel_dest)
-        if parent:
-            self.ensure_dirs(parent)
-
+        # The last request may be hours ago, before the encode. A router or VPN
+        # can have dropped that connection without a word; a request sent over
+        # it is never answered.
+        self.session.close()
         try:
+            parent = _parent_rel(rel_dest)
+            if parent:
+                self.ensure_dirs(parent, cancel)
             if chunked:
                 self._upload_chunked(local, rel_dest, size, name, emit, cancel, job_id)
             else:
@@ -303,8 +331,8 @@ class WebDAVClient:
         credentials or a missing base folder count, because some plain servers
         accept PUT but answer PROPFIND with an error.
         """
-        resp = self._request("PROPFIND", self.base_url, "Connection check",
-                             headers={"Depth": "0"})
+        resp = self._short_request("PROPFIND", self.base_url, "Connection check",
+                                   headers={"Depth": "0"})
         if resp.status_code in (401, 404):
             self._raise_for_status(resp, "Connection check")
 
@@ -328,7 +356,7 @@ class WebDAVClient:
         return False, f"Unexpected response: HTTP {resp.status_code}"
 
     # ------------------------------------------------------------------
-    # Small files: single streamed PUT
+    # Small files and plain servers: single streamed PUT
     # ------------------------------------------------------------------
     def _upload_plain(
         self,
@@ -341,7 +369,44 @@ class WebDAVClient:
         job_id: str,
     ) -> None:
         url = self.file_url(rel_dest)
+        # Nextcloud publishes a PUT only once it is complete. Plain servers
+        # write straight into the file: a broken upload would replace a film
+        # already in the library with half of the new one.
+        if self.supports_chunking():
+            self._put(local, url, size, name, emit, cancel, job_id)
+            return
+        if not self._can_move(rel_dest, cancel):
+            try:
+                self._put(local, url, size, name, emit, cancel, job_id)
+            except _UploadCancelled:
+                self._delete_quietly(url)  # half a file by now
+                raise
+            return
+        # A name of its own per attempt: the server can keep the file of a broken
+        # one locked (HTTP 423) until it notices that the connection is gone.
+        temp_url = self.file_url(f"{rel_dest}.{uuid.uuid4().hex[:8]}.upload")
+        try:
+            self._put(local, temp_url, size, name, emit, cancel, job_id)
+            if cancel.is_set():
+                raise _UploadCancelled("Upload cancelled")
+        except (_UploadCancelled, WebDAVError):
+            self._delete_quietly(temp_url)
+            raise
+        resp = self._request("MOVE", temp_url, f"MOVE {temp_url}",
+                             headers={"Destination": url, "Overwrite": "T"})
+        if resp.status_code >= 400:
+            # Advertised but refused, e.g. by a proxy that rewrites the host.
+            self._delete_quietly(temp_url)
+            self._put(local, url, size, name, emit, cancel, job_id)
 
+    def _can_move(self, rel_dest: str, cancel: threading.Event) -> bool:
+        url = self.file_url(_parent_rel(rel_dest))
+        resp = self._short_request("OPTIONS", url, f"OPTIONS {url}", cancel)
+        allowed = (getattr(resp, "headers", None) or {}).get("Allow", "")
+        return "MOVE" in [m.strip().upper() for m in allowed.split(",")]
+
+    def _put(self, local: Path, url: str, size: int, name: str, emit,
+             cancel: threading.Event, job_id: str) -> None:
         def on_progress(sent: int) -> None:
             pct = min(100.0, sent / size * 100) if size else 100.0
             self._emit(emit, job_id, "running", pct,
@@ -355,15 +420,10 @@ class WebDAVClient:
                     data=reader,
                     headers={"Content-Length": str(size)},
                 )
-            except _UploadCancelled:
-                # Mid-stream cancel: the server may hold a partial file.
-                self._delete_quietly(url)
-                raise
             except WebDAVError as exc:
                 # urllib3 may wrap the reader's _UploadCancelled in a
                 # ConnectionError; the cancel event is the source of truth.
                 if cancel.is_set():
-                    self._delete_quietly(url)
                     raise _UploadCancelled("Upload cancelled") from exc
                 raise
         self._raise_for_status(resp, f"PUT {url}")
@@ -371,7 +431,12 @@ class WebDAVClient:
     def _delete_quietly(self, url: str) -> None:
         """Best-effort remote DELETE (partial-upload cleanup); never raises."""
         try:
-            self.session.request("DELETE", url, timeout=TIMEOUT)
+            self.session.close()  # its connection may be the broken one
+            for _ in range(DELETE_ATTEMPTS):
+                resp = self.session.request("DELETE", url, timeout=SHORT_TIMEOUT)
+                if resp.status_code != 423:
+                    return
+                time.sleep(DELETE_WAIT_S)
         except requests.RequestException:
             pass
 

@@ -6,6 +6,7 @@ sent. Stage callables are injected via JobManager(cfg_getter, stages=...).
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -125,9 +126,9 @@ def test_happy_path_event_sequence(tmp_path):
     while not sub.empty():
         events.append(sub.get_nowait())
     stages = [e["stage"] for e in events if e.get("job_id") == job.id]
-    # One encode pass now, no RIP: APP -> ENCODE -> UPLOAD -> CLEANUP -> DONE.
+    # One encode pass, no RIP.
     run = [s for i, s in enumerate(stages) if i == 0 or s != stages[i - 1]]
-    assert run == ["APP", "ENCODE", "UPLOAD", "CLEANUP", "DONE"]
+    assert run == ["APP", "ENCODE", "REMUX", "UPLOAD", "CLEANUP", "DONE"]
     assert "RIP" not in stages
     for e in events:
         if e.get("job_id") == job.id:
@@ -281,7 +282,7 @@ def test_job_serializes_targets_and_display_title(tmp_path):
 
 def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path):
     """_default_stages must wire handbrake.encode and destination.for_config."""
-    from app import destination, handbrake, jobs
+    from app import config, destination, drives, handbrake, jobs, remux
 
     captured = {}
 
@@ -302,6 +303,13 @@ def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path
     monkeypatch.setattr(destination, "for_config", lambda cfg: FakeDest())
     monkeypatch.setattr(jobs, "_resolve_handbrake", lambda cfg: "/fake/HandBrakeCLI")
 
+    monkeypatch.setattr(config, "resolve_mkvmerge", lambda cfg: "/fake/mkvmerge")
+    monkeypatch.setattr(remux, "remux", lambda tool, path, emit, cancel:
+                        captured.update(mkvmerge=tool, remuxed=path.name))
+    monkeypatch.setattr(drives, "list_drives",
+                        lambda: [drives.Drive("/dev/sr0", "FILM", True),
+                                 drives.Drive("/dev/sr1", "old", False)])
+
     stages = jobs._default_stages(make_cfg(tmp_path))
     stages.encode("/dev/sr0", 3, tmp_path / "o.mkv", "hevc", 22,
                   lambda ev: None, threading.Event())
@@ -314,6 +322,15 @@ def test_default_stages_bind_handbrake_and_the_destination(monkeypatch, tmp_path
     assert captured["sent"] == "Movies/A/A.mkv"
     stages.check()
     assert captured["checked"] is True
+    stages.remux(tmp_path / "o.mkv", lambda ev: None, threading.Event())
+    assert (captured["mkvmerge"], captured["remuxed"]) == ("/fake/mkvmerge", "o.mkv")
+    assert [stages.disc_label(d) for d in ("/dev/sr0", "/dev/sr1", "/x.iso")] == \
+        ["FILM", "", None]
+
+    # Without mkvmerge nothing starts, a retry included.
+    monkeypatch.setattr(config, "resolve_mkvmerge", lambda cfg: None)
+    with pytest.raises(remux.RemuxError, match="mkvtoolnix|MKVToolNix"):
+        jobs._default_stages(make_cfg(tmp_path)).check()
 
 
 def test_resolve_handbrake_delegates_to_config(monkeypatch, tmp_path):
@@ -367,3 +384,165 @@ def test_is_reading_only_while_encoding_from_that_drive(tmp_path):
     mgr.cancel(job.id)
     wait_for_status(mgr, job.id, TERMINAL)
     assert mgr.is_reading("/dev/sr0") is False
+
+
+# ------------------------------------------- a finished encode outlives errors
+
+
+class FlakyStages(FakeStages):
+    """Fails in the named step until `broken` is cleared."""
+
+    def __init__(self, broken: str = "", label: str | None = None) -> None:
+        super().__init__()
+        self.broken = broken
+        self.label = label
+        self.log: list[str] = []
+
+    def funcs(self) -> StageFuncs:
+        return StageFuncs(encode=self.encode, send=self.send, check=self.check,
+                          remux=self.remux, disc_label=lambda drive: self.label)
+
+    def _step(self, name: str) -> None:
+        self.log.append(name)
+        if self.broken == name:
+            raise RuntimeError(f"{name} failed")
+
+    def check(self) -> None:
+        self._step("check")
+
+    def encode(self, source, title_index, dst, *rest):
+        self._step(f"encode{title_index}")
+        return super().encode(source, title_index, dst, *rest)
+
+    def remux(self, path, emit, cancel):
+        self._step("remux")
+        path.write_bytes(path.read_bytes() + b"+REMUX")
+        return path
+
+    def send(self, local, rel_dest, *rest):
+        self._step("send")
+        assert Path(local).read_bytes() == b"FAKE-ENCODED+REMUX"
+        super().send(local, rel_dest, *rest)
+
+
+def rip(mgr: JobManager, targets=None, disc_name: str = "DISC_1"):
+    job = mgr.create_job(drive="/dev/sr0", targets=targets or [movie_target()],
+                         tmdb_id=1, display_title="Film", year=2020, profile="hevc",
+                         disc_name=disc_name)
+    return wait_for_status(mgr, job.id, TERMINAL)
+
+
+@pytest.mark.parametrize("broken, repeated", [
+    ("send", ["check", "send"]),
+    ("remux", ["check", "remux", "send"]),
+])
+def test_retry_does_not_encode_again(tmp_path, broken, repeated):
+    fake = FlakyStages(broken)
+    mgr = make_manager(tmp_path, fake)
+    job = rip(mgr)
+    assert job.status is Stage.ERROR and job.kept
+    assert f"{broken} failed" in job.error
+
+    # Still down: the file has to survive any number of attempts.
+    fake.broken = "check"
+    assert mgr.retry(job.id) is True
+    assert wait_for_status(mgr, job.id, TERMINAL).kept
+
+    fake.broken, fake.log = "", []
+    assert mgr.retry(job.id) is True
+    assert wait_for_status(mgr, job.id, TERMINAL).status is Stage.DONE
+    assert fake.log == repeated
+    assert not (tmp_path / "work" / job.id).exists()
+    assert mgr.retry(job.id) is False
+
+
+def test_unsaved_file_survives_a_restart(tmp_path):
+    fake = FlakyStages("send")
+    old = rip(make_manager(tmp_path, fake))
+    fake.broken, fake.log = "", []
+
+    mgr = make_manager(tmp_path, fake)  # a fresh process
+    [listed] = mgr.list_jobs()
+    assert (listed["id"], listed["status"], listed["kept"]) == (old.id, "ERROR", "remuxed")
+    assert listed["error"] == "send failed"
+    assert mgr.retry(old.id) is True
+    assert wait_for_status(mgr, old.id, TERMINAL).status is Stage.DONE
+    assert fake.log == ["check", "send"]
+
+
+def test_restore_ignores_folders_that_are_not_ours(tmp_path):
+    fake = FlakyStages("send")
+    job = rip(make_manager(tmp_path, fake))
+    work = tmp_path / "work"
+    (work / job.id).rename(work / "renamed")
+    for name, text in (("a", "{}"), ("b", "[]"), ("c", "not json")):
+        (work / name).mkdir()
+        (work / name / "job.json").write_text(text)
+    assert make_manager(tmp_path, fake).list_jobs() == []
+    assert (work / "renamed").is_dir()
+
+
+def test_retry_continues_a_season_disc_with_the_remaining_episodes(tmp_path):
+    fake = FlakyStages("send", label="DISC_1")
+    mgr = make_manager(tmp_path, fake)
+    job = rip(mgr, [movie_target(1, "A"), movie_target(2, "B")])
+    fake.broken, fake.log = "", []
+    mgr.retry(job.id)
+    assert wait_for_status(mgr, job.id, TERMINAL).status is Stage.DONE
+    assert fake.log == ["check", "send", "encode2", "remux", "send"]
+
+
+def test_retry_refuses_to_encode_from_another_disc(tmp_path):
+    """Days later another disc may be in the drive: wrong film, right name."""
+    fake = FlakyStages("send", label="OTHER")
+    mgr = make_manager(tmp_path, fake)
+    job = rip(mgr, [movie_target(1, "A"), movie_target(2, "B")])
+    fake.broken = ""
+    mgr.retry(job.id)
+    failed = wait_for_status(mgr, job.id, TERMINAL)
+    assert "Insert the disc DISC_1" in failed.error
+    assert "encode2" not in fake.log and len(fake.sends) == 1
+
+    fake.label = "DISC_1"
+    mgr.retry(job.id)
+    assert wait_for_status(mgr, job.id, TERMINAL).status is Stage.DONE
+
+
+def test_discard_deletes_the_kept_file(tmp_path):
+    mgr = make_manager(tmp_path, FlakyStages("send"))
+    job = rip(mgr)
+    assert mgr.discard(job.id) is True
+    assert job.status is Stage.CANCELLED and job.error is None
+    assert not (tmp_path / "work" / job.id).exists()
+    assert mgr.discard(job.id) is False and mgr.retry(job.id) is False
+
+
+def test_cancelling_a_queued_retry_keeps_the_file(tmp_path):
+    fake = FlakyStages("send")
+    mgr = make_manager(tmp_path, fake)
+    job = rip(mgr)
+    mgr._pending = SimpleNamespace(put=lambda _id: None)  # a busy worker
+    assert mgr.retry(job.id) and mgr.cancel(job.id)
+    assert job.status is Stage.ERROR and job.kept
+    assert list((tmp_path / "work" / job.id).glob("*.mkv"))
+
+
+def test_only_our_own_stale_leftovers_are_removed(tmp_path):
+    work = tmp_path / "work"
+    old = time.time() - 2 * 3600
+
+    def folder(name: str, file: str, mtime: float) -> Path:
+        path = work / name
+        path.mkdir(parents=True)
+        (path / file).write_bytes(b"x")
+        for p in (path / file, path):
+            os.utime(p, (mtime, mtime))
+        return path
+
+    stale = folder("a" * 32, "Film.mkv", old)
+    kept = [folder("b" * 32, "Film.mkv", time.time()),  # another instance?
+            folder("c" * 32, "notes.txt", old),
+            folder("My films", "Film.mkv", old)]
+    make_manager(tmp_path, FakeStages())
+    assert not stale.exists()
+    assert all(p.exists() for p in kept)

@@ -11,6 +11,7 @@ import dataclasses
 import json
 import queue
 import threading
+import urllib.request
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -75,6 +76,10 @@ def _find_handbrake(cfg: Any) -> str | None:
     return _config_module().resolve_binaries(cfg)
 
 
+def _find_mkvmerge(cfg: Any) -> str | None:
+    return _config_module().resolve_mkvmerge(cfg)
+
+
 def _tmdb_key(cfg: Any) -> str:
     """Configured TMDb credential, falling back to the build-time baked one."""
     from . import metadata  # lazy
@@ -121,22 +126,33 @@ def health() -> dict:
     try:
         cfg = _load_config()
     except Exception as exc:
-        return {"ok": False, "binaries": {"handbrake": False},
+        return {"ok": False, "binaries": {"handbrake": False, "mkvmerge": False},
                 "destination_ok": None, "tmdb_key_set": False,
                 "config_ok": False, "error": str(exc)}
     try:
         hb = _find_handbrake(cfg)
     except Exception:
         hb = None
+    try:
+        mkvmerge = _find_mkvmerge(cfg)
+    except Exception:
+        mkvmerge = None
     destination_ok = _check_destination(cfg)
     tmdb_key_set = bool(_tmdb_key(cfg))
     dvdcss_ok, dvdcss_hint = _dvdcss_state()
-    ok = bool(hb) and dvdcss_ok and destination_ok is not False
+    ok = bool(hb) and bool(mkvmerge) and dvdcss_ok and destination_ok is not False
     return {"ok": ok,
-            "binaries": {"handbrake": bool(hb)},
+            "binaries": {"handbrake": bool(hb), "mkvmerge": bool(mkvmerge)},
+            "mkvmerge_hint": "" if mkvmerge else _mkvmerge_hint(),
             "destination_ok": destination_ok, "tmdb_key_set": tmdb_key_set,
             "dvdcss_ok": dvdcss_ok, "dvdcss_hint": dvdcss_hint,
             "config_ok": True}
+
+
+def _mkvmerge_hint() -> str:
+    from . import remux  # lazy
+
+    return remux.hint()
 
 
 def _dvdcss_state() -> tuple[bool, str]:
@@ -337,6 +353,13 @@ def jobs_create(body: JobCreate):
     except Exception as exc:
         return _err(f"Could not build destination paths: {exc}", 400)
 
+    try:
+        mkvmerge = _find_mkvmerge(_load_config())
+    except Exception as exc:
+        return _err(f"Could not load settings: {exc}", 500)
+    if not mkvmerge:
+        return _err(_mkvmerge_hint(), 503)
+
     if manager.has_active_duplicate(body.drive, [t.title_index for t in targets]):
         return _err("This disc is already being ripped", 409)
     try:
@@ -359,6 +382,21 @@ def jobs_cancel(job_id: str):
     if manager.get_job(job_id) is None:
         return _err("Job not found", 404)
     return {"ok": manager.cancel(job_id)}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def jobs_retry(job_id: str):
+    if manager.get_job(job_id) is None:
+        return _err("Job not found", 404)
+    return {"ok": manager.retry(job_id)}
+
+
+@app.post("/api/jobs/{job_id}/discard")
+def jobs_discard(job_id: str):
+    """Delete the finished file a failed job kept."""
+    if manager.get_job(job_id) is None:
+        return _err("Job not found", 404)
+    return {"ok": manager.discard(job_id)}
 
 
 @app.get("/api/events")
@@ -534,9 +572,21 @@ if STATIC_DIR.is_dir():
 # --------------------------------------------------------------------- run
 
 
+def _already_running() -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/health", timeout=5) as resp:
+            return "binaries" in json.load(resp)
+    except (OSError, ValueError):
+        return False
+
+
 def main() -> None:
     import uvicorn
 
+    if _already_running():
+        # Started twice: show the running one instead of dying on the port.
+        webbrowser.open(f"http://{HOST}:{PORT}/")
+        return
     manager.start()
     threading.Timer(
         1.0, lambda: webbrowser.open(f"http://{HOST}:{PORT}/")

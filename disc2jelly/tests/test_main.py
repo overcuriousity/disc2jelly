@@ -30,6 +30,11 @@ class _FakeRequest:
         return True
 
 
+@pytest.fixture(autouse=True)
+def _mkvmerge_installed(monkeypatch):
+    monkeypatch.setattr(main, "_find_mkvmerge", lambda cfg: "/usr/bin/mkvmerge")
+
+
 def _fresh_manager(monkeypatch) -> jobs_mod.JobManager:
     mgr = jobs_mod.JobManager(cfg_getter=lambda: None)
     monkeypatch.setattr(main, "manager", mgr)
@@ -413,7 +418,8 @@ def test_health_reports_handbrake_and_destination(monkeypatch, tmp_path):
                         lambda: _cfg(destination_kind="local", local_path=str(tmp_path)))
     monkeypatch.setattr(main, "_find_handbrake", lambda cfg: "/usr/bin/HandBrakeCLI")
     body = TestClient(main.app, base_url=BASE_URL).get("/api/health").json()
-    assert body["binaries"] == {"handbrake": True}
+    assert body["binaries"] == {"handbrake": True, "mkvmerge": True}
+    assert body["mkvmerge_hint"] == ""
     assert "makemkv" not in body["binaries"]
     assert body["destination_ok"] is True
 
@@ -520,3 +526,39 @@ def test_tmdb_search_query_cleaning(monkeypatch, typed, hits, expected):
     monkeypatch.setattr(md, "search_movies", search)
     TestClient(main.app, base_url=BASE_URL).get("/api/tmdb/search", params={"q": typed})
     assert asked == expected
+
+
+# ------------------------------------------------- mkvmerge, retry, discard
+
+
+def test_no_rip_starts_without_mkvmerge(monkeypatch):
+    mgr = _fresh_manager(monkeypatch)
+    monkeypatch.setattr(main, "_find_mkvmerge", lambda cfg: None)
+    client = TestClient(main.app, base_url=BASE_URL)
+    resp = client.post("/api/jobs", json={"drive": "/dev/sr0", "title": "X", "titles": [1]})
+    assert resp.status_code == 503
+    assert "mkvmerge" in resp.json()["error"]
+    assert mgr.list_jobs() == []
+    health = client.get("/api/health").json()
+    assert health["ok"] is False
+    assert "mkvmerge" in health["mkvmerge_hint"]
+
+
+@pytest.mark.parametrize("action", ["retry", "discard"])
+def test_retry_and_discard_routes(monkeypatch, action):
+    mgr = _fresh_manager(monkeypatch)
+    client = TestClient(main.app, base_url=BASE_URL)
+    assert client.post(f"/api/jobs/nope/{action}").status_code == 404
+    job = mgr.create_job("/dev/sr0", [], None, "X", None, "hevc")
+    assert client.post(f"/api/jobs/{job.id}/{action}").json() == {"ok": False}
+
+
+def test_second_start_opens_the_running_app(monkeypatch):
+    """It must not touch the work folder the first one is encoding into."""
+    mgr = _fresh_manager(monkeypatch)
+    opened = []
+    monkeypatch.setattr(main, "_already_running", lambda: True)
+    monkeypatch.setattr(main.webbrowser, "open", opened.append)
+    monkeypatch.setattr(mgr, "start", lambda: pytest.fail("must not start"))
+    main.main()
+    assert opened == [f"{BASE_URL}/"]

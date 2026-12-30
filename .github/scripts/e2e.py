@@ -57,6 +57,7 @@ def main() -> None:
     health = wait_until_up()
     print("health:", health)
     expect(health["binaries"]["handbrake"], "HandBrakeCLI is found")
+    expect(health["binaries"]["mkvmerge"], "mkvmerge is found")
     if args.require_dvdcss:
         expect(health["dvdcss_ok"], "libdvdcss is found")
 
@@ -99,7 +100,8 @@ def main() -> None:
     for codec, what in ((b"V_MPEGH/ISO/HEVC", "video is HEVC"),
                         (b"A_AC3", "AC-3 audio is passed through"),
                         (b"A_FLAC", "LPCM audio becomes FLAC"),
-                        (b"S_VOBSUB", "subtitles are kept")):
+                        (b"S_VOBSUB", "subtitles are kept"),
+                        (b"mkvmerge", "the file was rewritten by mkvmerge")):
         expect(codec in head, what)
 
 

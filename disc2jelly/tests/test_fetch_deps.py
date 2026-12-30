@@ -1,4 +1,4 @@
-"""Tests for build/fetch_deps.py — the HandBrakeCLI vendoring script.
+"""Tests for build/fetch_deps.py — the script vendoring HandBrakeCLI and mkvmerge.
 
 The checksum pin is the integrity guarantee for a binary we redistribute, so
 the local-archive escape hatch must be verified exactly like a download, and
@@ -37,6 +37,15 @@ def make_archive(tmp_path: Path, exe=b"MZ fake", licence=True) -> Path:
     return path
 
 
+def make_mkvtoolnix(tmp_path: Path, licence=True) -> Path:
+    path = tmp_path / "mkvtoolnix.zip"
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mkvtoolnix/mkvmerge.exe", b"MZ merge")
+        if licence:
+            zf.writestr("mkvtoolnix/doc/COPYING.txt", "GPLv2 text")
+    return path
+
+
 def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -44,14 +53,26 @@ def digest(path: Path) -> str:
 def test_local_archive_skips_download(monkeypatch, tmp_path):
     archive = make_archive(tmp_path)
     monkeypatch.setattr(fetch_deps, "HANDBRAKE_SHA256", digest(archive))
+    mkvtoolnix = make_mkvtoolnix(tmp_path)
+    monkeypatch.setattr(fetch_deps, "MKVTOOLNIX_SHA256", digest(mkvtoolnix))
     monkeypatch.setattr(fetch_deps, "fetch",
                         lambda url: pytest.fail("no download expected"))
     vendor = tmp_path / "vendor"
 
     assert fetch_deps.main(
-        ["--archive", str(archive), "--vendor-dir", str(vendor)]) == 0
+        ["--archive", str(archive), "--mkvtoolnix-archive", str(mkvtoolnix),
+         "--vendor-dir", str(vendor)]) == 0
     assert (vendor / "HandBrakeCLI.exe").read_bytes() == b"MZ fake"
     assert (vendor / "COPYING").exists()
+    assert (vendor / "mkvmerge.exe").read_bytes() == b"MZ merge"
+    assert (vendor / "MKVToolNix-COPYING.txt").exists()
+
+
+def test_mkvmerge_is_not_shipped_without_its_licence(tmp_path):
+    payload = make_mkvtoolnix(tmp_path, licence=False).read_bytes()
+    with pytest.raises(SystemExit, match="licence"):
+        fetch_deps.install_mkvmerge(payload, tmp_path / "vendor")
+    assert not (tmp_path / "vendor" / "mkvmerge.exe").exists()
 
 
 def test_local_archive_still_checksum_verified(monkeypatch, tmp_path):

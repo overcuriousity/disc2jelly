@@ -63,11 +63,11 @@ async function refreshHealth() {
   try {
     const h = await api("/api/health");
     setDot("dot-dvdcss", h.dvdcss_ok === undefined ? null : h.dvdcss_ok);
-    setDot("dot-handbrake", h.binaries && h.binaries.handbrake);
+    setDot("dot-handbrake", h.binaries && h.binaries.handbrake && h.binaries.mkvmerge);
     setDot("dot-destination", h.destination_ok === null ? null : h.destination_ok);
     // A saved key is not proof that it works.
     setDot("dot-tmdb", h.tmdb_key_set ? !state.lookupFailed : null);
-    showDvdCssHint(h.dvdcss_ok === false ? (h.dvdcss_hint || "") : "");
+    showSetupHint([h.dvdcss_hint, h.mkvmerge_hint].filter(Boolean).join("\n\n"));
   } catch (e) {
     ["dot-dvdcss", "dot-handbrake", "dot-destination", "dot-tmdb"]
       .forEach((id) => setDot(id, null));
@@ -310,8 +310,8 @@ async function applyDiscHint(label) {
 /* There is no install button: VideoLAN publishes libdvdcss as source only,
    so the app can explain what to do but never fetch it. The server sends the
    platform-specific instructions, including the exact target folder. */
-function showDvdCssHint(hint) {
-  const banner = $("dvdcss-banner");
+function showSetupHint(hint) {
+  const banner = $("setup-banner");
   if (!banner) return;
   if (!hint) {
     banner.hidden = true;
@@ -511,7 +511,7 @@ async function startRip() {
 
 const BADGE_TEXT = {
   DETECT: "Waiting…", IDENTIFY: "Waiting…",
-  ENCODE: "Copying from disc…", UPLOAD: "Saving…", CLEANUP: "Tidying up…",
+  ENCODE: "Copying from disc…", REMUX: "Preparing the file…", UPLOAD: "Saving…", CLEANUP: "Tidying up…",
   DONE: "Done", ERROR: "Something went wrong", CANCELLED: "Cancelled",
 };
 
@@ -532,9 +532,14 @@ function jobCard(job) {
     '  <span class="badge running"></span>' +
     "</div>" +
     stageRow("enc", "Rip &amp; shrink") +
+    stageRow("rmx", "Prepare") +
     stageRow("up", "Save") +
     '<p class="job-error" hidden></p>' +
-    '<button class="btn btn-danger job-cancel">Cancel</button>';
+    '<button class="btn btn-danger job-cancel">Cancel</button>' +
+    '<div class="row job-failed" hidden>' +
+    '  <button class="btn btn-accent job-retry"></button>' +
+    '  <button class="btn btn-danger job-discard">Delete the unsaved file</button>' +
+    "</div>";
   card.querySelector(".job-name").textContent =
     job.display_title + (job.year ? " (" + job.year + ")" : "");
   card.querySelector(".job-cancel").addEventListener("click", async () => {
@@ -542,6 +547,20 @@ function jobCard(job) {
       await api("/api/jobs/" + job.id + "/cancel", { method: "POST" });
     } catch (e) {
       log("Cancel failed: " + e.message);
+    }
+  });
+  const act = async (action) => {
+    try {
+      await api("/api/jobs/" + job.id + "/" + action, { method: "POST" });
+      await refreshJobs();
+    } catch (e) {
+      alert("That did not work: " + e.message);
+    }
+  };
+  card.querySelector(".job-retry").addEventListener("click", () => act("retry"));
+  card.querySelector(".job-discard").addEventListener("click", () => {
+    if (confirm("Delete the finished file? The disc would have to be ripped again.")) {
+      act("discard");
     }
   });
   return card;
@@ -590,9 +609,17 @@ function updateJobCard(job) {
   const finished = ["DONE", "ERROR", "CANCELLED"].includes(job.status);
   card.querySelector(".job-cancel").hidden = finished;
 
+  // "kept" means the encoded file is still there: only saving it failed.
+  card.querySelector(".job-failed").hidden = job.status !== "ERROR";
+  card.querySelector(".job-retry").textContent =
+    job.kept ? "Try saving again" : "Try again";
+  card.querySelector(".job-discard").hidden = !job.kept;
+
   const st = state.jobs[job.id] || {};
-  setBar(card, "enc", st.encPct || (job.status === "DONE" ? 100 : 0),
+  setBar(card, "enc", st.encPct || (job.status === "DONE" || job.kept ? 100 : 0),
     st.encExtra || "");
+  setBar(card, "rmx", st.rmxPct ||
+    (job.status === "DONE" || job.kept === "remuxed" ? 100 : 0));
   setBar(card, "up", st.upPct || (job.status === "DONE" ? 100 : 0));
 
   if (job.last_event) applyEventToCard(job.last_event, card);
@@ -656,6 +683,9 @@ function applyEventToCard(ev, card) {
     if (ev.eta) extra += (extra ? " · " : "") + "left " + ev.eta;
     st.encExtra = extra;
     setBar(card, "enc", st.encPct, extra);
+  } else if (ev.stage === "REMUX") {
+    if (pct !== null && pct !== undefined) st.rmxPct = pct;
+    setBar(card, "rmx", st.rmxPct);
   } else if (ev.stage === "UPLOAD") {
     if (pct !== null && pct !== undefined) st.upPct = pct;
     setBar(card, "up", st.upPct);
@@ -712,6 +742,7 @@ const CFG_FIELDS = [
   ["temp_dir", "cfg-temp-dir"],
   ["encoder", "cfg-encoder"],
   ["handbrake_path", "cfg-handbrake-path"],
+  ["mkvmerge_path", "cfg-mkvmerge-path"],
 ];
 
 function setNumber(id, value) {

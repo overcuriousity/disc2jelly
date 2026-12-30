@@ -69,6 +69,7 @@ class Config:
     hevc_quality: int = 18
     h264_quality: int = 16
     handbrake_path: str = ""      # empty = auto-detect
+    mkvmerge_path: str = ""       # empty = auto-detect
     min_title_seconds: int = 600  # filter junk titles
 
 
@@ -216,22 +217,38 @@ def bundled_dirs() -> list[Path]:
     return dirs
 
 
-def handbrake_candidates() -> list[str]:
+def _candidates(name: str, windows_folder: str) -> list[str]:
     """Bundled copy first — the installer ships one and it is the known-good
     version — then the usual system install locations."""
-    exe = "HandBrakeCLI.exe" if sys.platform.startswith("win") else "HandBrakeCLI"
+    if not sys.platform.startswith("win"):
+        return [*(str(d / name) for d in bundled_dirs()),
+                f"/usr/bin/{name}", f"/usr/local/bin/{name}"]
+    exe = name + ".exe"
     cands = [str(d / exe) for d in bundled_dirs()]
-    if sys.platform.startswith("win"):
-        pf = os.environ.get("ProgramFiles", r"C:\Program Files")
-        pfx = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-        for base in dict.fromkeys((pf, pfx)):
-            cands.append(str(Path(base) / "HandBrake" / "HandBrakeCLI.exe"))
-    else:
-        cands += ["/usr/bin/HandBrakeCLI", "/usr/local/bin/HandBrakeCLI"]
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pfx = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    for base in dict.fromkeys((pf, pfx)):
+        cands.append(str(Path(base) / windows_folder / exe))
     return cands
+
+
+def _exe(name: str) -> str:
+    return name + ".exe" if sys.platform.startswith("win") else name
+
+
+def handbrake_candidates() -> list[str]:
+    return _candidates("HandBrakeCLI", "HandBrake")
+
+
+def mkvmerge_candidates() -> list[str]:
+    return _candidates("mkvmerge", "MKVToolNix")
 
 
 def resolve_binaries(cfg: Config) -> str | None:
     """Locate HandBrakeCLI, honoring a configured override. None if absent."""
-    hb_name = "HandBrakeCLI.exe" if sys.platform.startswith("win") else "HandBrakeCLI"
-    return find_binary(hb_name, cfg.handbrake_path, handbrake_candidates())
+    return find_binary(_exe("HandBrakeCLI"), cfg.handbrake_path, handbrake_candidates())
+
+
+def resolve_mkvmerge(cfg: Config) -> str | None:
+    """Locate mkvmerge, honoring a configured override. None if absent."""
+    return find_binary(_exe("mkvmerge"), cfg.mkvmerge_path, mkvmerge_candidates())

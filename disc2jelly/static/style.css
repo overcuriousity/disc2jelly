@@ -294,7 +294,7 @@ summary {
   font-size: 0.9rem;
   margin: 10px 0 0;
 }
-.job-cancel { margin-top: 12px; }
+.job-cancel, .job-failed { margin-top: 12px; }
 
 /* ---- log pane ----------------------------------------------------------- */
 .log-pane pre {

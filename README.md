@@ -9,10 +9,10 @@ One-click DVD → Jellyfin ingest, for films **and** TV series. Insert disc, con
 
 ```
 DVD → HandBrake (decrypt via libdvdcss + encode, single pass, HEVC/H.264 MKV)
-    → Jellyfin naming (TMDb film or series lookup) → folder or WebDAV → cleanup
+    → mkvmerge (clean seek index) → Jellyfin naming (TMDb film or series lookup) → folder or WebDAV → cleanup
 ```
 
-**On Windows one `setup.exe` brings its own Python and HandBrake.** The one thing it cannot bring is libdvdcss — see below.
+**On Windows one `setup.exe` brings its own Python, HandBrake and mkvmerge.** The one thing it cannot bring is libdvdcss — see below.
 
 ### Why DVD only
 
@@ -36,6 +36,7 @@ Build it from source, or copy the file from a player installation that already h
 |---|---|
 | Python ≥ 3.11 | `python3`, plus `python3-venv` on Debian/Ubuntu |
 | HandBrakeCLI | `handbrake-cli` (Debian/Ubuntu), `HandBrake` (Fedora/RPM Fusion — the CLI ships in the main package; the old `HandBrake-cli` split no longer exists) |
+| mkvmerge | `mkvtoolnix` |
 | libdvdcss | `libdvdcss2` via `libdvd-pkg` (Debian/Ubuntu), `libdvdcss` (Fedora, RPM Fusion's separate *free-tainted* repository) |
 
 On Fedora, all of it:
@@ -47,7 +48,7 @@ sudo dnf install "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-rel
 sudo dnf install rpmfusion-free-release-tainted
 ```
 ```bash
-sudo dnf install python3 HandBrake libdvdcss
+sudo dnf install python3 HandBrake libdvdcss mkvtoolnix
 ```
 
 A TMDb API key is optional — without one, type film and series names by hand.
@@ -77,19 +78,18 @@ powershell -ExecutionPolicy Bypass -File build\build_windows.ps1
 
 Needs [Inno Setup 6](https://jrsoftware.org/isdl.php). Output lands in `dist\`.
 
-If the HandBrakeCLI download fails with `CERTIFICATE_VERIFY_FAILED` (a
+If the HandBrakeCLI or MKVToolNix download fails with `CERTIFICATE_VERIFY_FAILED` (a
 TLS-inspecting proxy or antivirus, or a Windows cert store missing the chain),
 download the zip in a browser and hand it over — the pinned checksum is still
 enforced:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build\build_windows.ps1 -HandBrakeArchive C:\path\HandBrakeCLI-1.12.0-win-x86_64.zip
+powershell -ExecutionPolicy Bypass -File build\build_windows.ps1 -HandBrakeArchive C:\path\HandBrakeCLI-1.12.0-win-x86_64.zip -MkvToolNixArchive C:\path\mkvtoolnix-64-bit-99.0.zip
 ```
 
-HandBrakeCLI is pinned to a SHA-256 in `build/fetch_deps.py`, which refuses to build if the
-download does not match. To move to a new HandBrake release, bump `HANDBRAKE_VERSION`, run
-`python build\fetch_deps.py --print-hashes`, and paste the printed digest into
-`HANDBRAKE_SHA256`.
+HandBrakeCLI and MKVToolNix are pinned to a SHA-256 in `build/fetch_deps.py`, which refuses to build if the
+download does not match. To move to a new release, bump `HANDBRAKE_VERSION` or `MKVTOOLNIX_VERSION`, run
+`python build\fetch_deps.py --print-hashes`, and paste the printed digests in.
 
 ### A note on credentials
 
@@ -108,7 +108,7 @@ On Windows the installer already did this. Otherwise:
 3. **TMDb API key**: paste a v3 key or v4 token — enables automatic film and series detection from the disc label.
 4. Save. All four status dots should be green.
 
-Temp space is small now: the single-pass pipeline never writes a raw disc image, only the finished file, one at a time.
+Temp space is small now: the single-pass pipeline never writes a raw disc image, only the finished file, one at a time (briefly twice, while mkvmerge rewrites it). It lives in `~/.config/disc2jelly/work` (Windows: `%APPDATA%\disc2jelly\work`) until it is saved; Settings → Advanced → Temporary work folder moves it.
 
 ## Daily use (the wife workflow)
 
@@ -116,7 +116,7 @@ Temp space is small now: the single-pass pipeline never writes a raw disc image,
 2. The app shows the main title (longest) and its best TMDb guess: **"We think this is: Movie (Year)"**.
    - Wrong guess? Click **Search other** or type the title manually.
 3. Choose profile: **Smaller file (HEVC)** (default) or **Maximum compatibility (H.264)**.
-4. Press **RIP & UPLOAD**. Watch the three bars (Rip → Encode → Upload). Done — the movie appears in Jellyfin after its next library scan (or trigger a scan in Jellyfin).
+4. Press **RIP & UPLOAD**. Watch the three bars (Rip & shrink → Prepare → Save). Done — the movie appears in Jellyfin after its next library scan (or trigger a scan in Jellyfin).
 
 Extras/bonus titles: tick additional titles before starting; they land in the film's folder under a disambiguated name.
 
@@ -169,9 +169,11 @@ Titles the scanner detects as duplicates (DVDs routinely expose the main feature
 ## Troubleshooting
 
 - **Red "Disc reader" dot**: libdvdcss is missing, and the banner names the folder it belongs in. Windows: put `libdvdcss-2.dll` there and restart. Linux: install your distro's `libdvdcss` package.
-- **Red "Movie shrinker" dot**: HandBrakeCLI not found. Linux: install it (see [Requirements](#requirements)), or set the path in Settings (`handbrake_path`).
+- **Red "Movie shrinker" dot**: HandBrakeCLI or mkvmerge not found. Linux: install it (see [Requirements](#requirements)), or set the path in Settings → Advanced.
 - **Red "Movie look-up" dot**: the last TMDb request failed; the reason is shown under the search field. Ripping still works, using the name as typed.
 - **No disc found**: Linux — check the user can access the optical drive (`cdrom` group / udev rules).
+- **Saving failed**: the finished file is kept, also across a restart. Fix the cause and press **Try saving again**, or delete the file there. On a season disc the remaining episodes follow, so leave the disc in.
+- **"The server did not answer"**: the WebDAV server accepted the connection but not the request. On the server, check the WebDAV service and that the media drive is mounted and responds.
 - **Upload fails with quota/auth errors**: check Settings → Test server connection; use an app password, not your main password.
 - **Progress bar stalls on "Analyzing source"**: HandBrake is scanning the disc, normal for 1–3 min.
 - **A scratched disc fails partway**: the single-pass pipeline has no intermediate file to retry from. HandBrake pushes through most read errors with artefacts, but a badly damaged disc will lose the job.

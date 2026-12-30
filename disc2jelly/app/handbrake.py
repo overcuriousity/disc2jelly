@@ -92,7 +92,7 @@ def disc_source(handbrake_path: str, device: str | Path) -> str:
     return source[:2] + "\\VIDEO_TS"
 
 
-def _terminate(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
+def terminate(proc: subprocess.Popen, grace_s: float = 5.0) -> None:
     """Cross-platform terminate with kill fallback (no fcntl/signals)."""
     if proc.poll() is not None:
         return
@@ -238,7 +238,7 @@ def encode(
     while True:
         if cancel.is_set():
             cancelled = True
-            _terminate(proc, grace_s=5.0)
+            terminate(proc, grace_s=5.0)
             break
         try:
             seg = segments.get(timeout=0.1)
